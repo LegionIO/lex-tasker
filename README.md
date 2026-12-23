@@ -34,6 +34,18 @@ The periodic wakeup and delayed fetch share a database query for eligible tasks.
 
 Tasker checks for cancellation and unsuccessful terminal states before evaluating a relationship and again when inserting the child. A cancellation timestamp settles a pending task as `task.cancelled`. Later deliveries cannot replace a finalized task's arguments, payload or results, even if the update omits its status.
 
+### Workers without database access
+
+A worker can finish a tracked task by sending `TaskUpdate` on `task.update` with a `runner_outcome` object. The object carries the registered `runner_class` and `function` strings, a `gaia_private` boolean and an optional `attempt_id`. The existing top-level `tenant_id` and `token` identify the tenant and execution when applicable.
+
+Tasker checks the identity against the stored task before writing. Only the delivery that changes the row can emit an outcome. After commit the host receives `task.completed`, `task.skipped`, `task.cancelled` or `task.failed` with the actual stored status. A rolled-back change emits nothing. The event is process-local and carries no arguments or results. Ordinary status updates keep their previous behavior.
+
+The worker sends a separate `CheckSubtask` on `task.subtask.check` with `required_parent_status: 'task.completed'` and the parent `execution_token` when present. The two queues can deliver out of order. If the parent is still running, Tasker raises before evaluating relationships and lets the subscription retry. An unsuccessful terminal status or a mismatched execution ends the branch.
+
+When a relationship task already has a saved public result, Tasker checks that the new result matches it before evaluating relationships and again before creating children. A private check cannot replace a saved public result. A status-only parent has no stored output to compare. Matching redeliveries reuse the same child.
+
+Upgrade Tasker consumers before workers start sending these optional fields. Polls and older checks without the prerequisite still work.
+
 ## Optional Synapse routing
 
 Load [lex-synapse](https://github.com/LegionIO/lex-synapse) to evaluate explicitly wrapped relationships before creating their child tasks. An accepted evaluation supplies the child arguments directly and skips the ordinary condition and transformation stages. Synapse output must be a Hash.

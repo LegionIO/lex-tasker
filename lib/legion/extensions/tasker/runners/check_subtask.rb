@@ -18,6 +18,9 @@ module Legion
             parent = tasker_parent(task_id: opts[:task_id])
             blocked = tasker_parent_stop(task: parent) || tasker_parent_stop(task: opts)
             return { success: true, subtasks: 0, created: 0, status: blocked } if blocked
+            unless tasker_parent_ready?(parent: parent, trigger_id: trigger[:function_id], context: opts)
+              return { success: false, subtasks: 0, created: 0, reason: :parent_mismatch }
+            end
 
             relationships = find_subtasks(trigger_id: trigger[:function_id]).select do |relationship|
               relationship[:allow_new_chains] || (relationship[:chain_id] && relationship[:chain_id] == opts[:chain_id])
@@ -60,6 +63,32 @@ module Legion
             status
           end
 
+          def tasker_parent_ready?(parent:, trigger_id:, context:)
+            return true unless context.key?(:required_parent_status)
+            return false unless context[:required_parent_status] == task_status(name: :completed)
+            return false unless parent[:id] && parent[:function_id] == trigger_id
+            return false unless tasker_execution_matches?(task: parent, token: context[:execution_token], attempt_id: context[:attempt_id],
+                                                          tenant_id: context[:tenant_id])
+
+            # Updates and checks travel on separate queues. Only the subscription
+            # can request bounded redelivery when the check arrives first.
+            raise "Task #{parent[:id]} is awaiting completion" unless task_terminal_status?(status: parent[:status])
+
+            parent[:status] == context[:required_parent_status] && tasker_result_matches?(parent: parent, context: context)
+          end
+
+          def tasker_result_matches?(parent:, context:)
+            # Only relationship tasks can have a saved public result. Older
+            # status-only rows have no output with which to identify a replay.
+            return true unless parent[:relationship_id] && parent[:results]
+            return false if context[:gaia_private]
+
+            result = context.fetch(:result) { context[:results] }
+            return false unless result.is_a?(Hash)
+
+            json_load(parent[:results]) == json_load(json_dump(result))
+          end
+
           def tasker_child_depth(parent:, context:, count:)
             policy = settings.fetch(:execution)
             depth = [Integer(parent[:depth]), Integer(context.fetch(:depth, parent[:depth]))].max + 1
@@ -96,7 +125,7 @@ module Legion
               status: task_status(name: :delayed), task_delay: delay.ceil,
               payload: json_dump({ message_type: stage[:message_type], options: envelope }), function_args: json_dump(envelope[:args])
             }
-            child = tasker_store_child(key: key, values: values, envelope: envelope)
+            child = tasker_store_child(key: key, values: values, envelope: envelope, context: context)
             tasker_deliver_child(**child) if child
           end
 
@@ -111,6 +140,7 @@ module Legion
 
           def tasker_child_envelope(relationship:, parent:, trigger:, result:, depth:, context:)
             metadata = context.slice(*Legion::Transport::Task::Protocol::METADATA_FIELDS).except(:task_id, :message_id)
+            metadata = metadata.except(:execution_token, :attempt_id) if context.key?(:required_parent_status)
             envelope = metadata.merge(relationship.slice(:relationship_id, :chain_id, :function_id, :function, :runner_class, :runner_id,
                                                          :runner_routing_key, :debug, :conditions, :transformation, :engine, :schema, :engine_options).compact)
             original = context[:original_args]
@@ -129,7 +159,7 @@ module Legion
             child&.values
           end
 
-          def tasker_store_child(key:, values:, envelope:)
+          def tasker_store_child(key:, values:, envelope:, context:)
             model = Legion::Data::Model::Task
             delayed_signal = values[:task_delay].positive? && envelope[:synapse_signal_id]
             return { created: true, task: model.create(values).values } unless key || delayed_signal
@@ -142,6 +172,7 @@ module Legion
                 parent = model.where(id: values[:parent_id]).for_update.first
                 raise ArgumentError, 'subtask parent does not exist' unless parent
                 next if tasker_parent_stop(task: parent.values)
+                next unless tasker_parent_ready?(parent: parent.values, trigger_id: envelope[:trigger_function_id], context: context)
 
                 existing = tasker_existing_child(key: key)
                 next { created: false, task: existing } if existing

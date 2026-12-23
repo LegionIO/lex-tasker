@@ -83,6 +83,15 @@ module Legion
             @data_model || Legion::Data::Model
           end
 
+          # The released schema has no lease columns. Older installations may
+          # still have an execution token or an attempt ID on the parent row.
+          def tasker_execution_matches?(task:, token:, attempt_id:, tenant_id:)
+            return false if task.key?(:execution_token) && task[:execution_token] != token
+            return false if task[:attempt_id] && task[:attempt_id].to_s != attempt_id.to_s
+
+            !task[:tenant_id] || !tenant_id || task[:tenant_id] == tenant_id
+          end
+
           def tasker_target_route(target:, function:)
             prefix = target[:routing_key]
             prefix = "#{target[:exchange]}.#{target[:queue]}" if prefix.to_s.strip.empty?

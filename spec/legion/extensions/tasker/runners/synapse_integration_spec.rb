@@ -71,6 +71,35 @@ RSpec.describe 'Optional synapse relationship integration' do
     expect(integration).not_to have_received(:attach_task)
   end
 
+  it 'rechecks execution ownership before inserting a child after evaluation' do
+    TASKER_SPEC_DB.alter_table(:tasks) { add_column :execution_token, String }
+    parent = Legion::Data::Model::Task.where(id: fixture[:parent][:id])
+    parent.update(execution_token: 'first')
+    allow(integration).to receive(:evaluate_relationship) do
+      parent.update(execution_token: 'replacement')
+      { wrapped: true, allowed: true, result: { mapped: 7 }, signal_id: 123 }
+    end
+    result = runner.check_subtasks(**options, execution_token: 'first', required_parent_status: 'task.completed')
+    expect(result).to include(subtasks: 0, created: 0)
+    expect(integration).not_to have_received(:attach_task)
+    expect(Legion::Data::Model::Task.where(parent_id: fixture[:parent][:id])).to be_empty
+  end
+
+  it 'checks the public relationship result before evaluation and again at child insertion' do
+    parent = Legion::Data::Model::Task[fixture[:parent][:id]]
+    parent.update(relationship_id: fixture[:relationship].id, results: Legion::JSON.dump({ value: 42 }))
+    marked = options.merge(required_parent_status: 'task.completed')
+    expect(runner.check_subtasks(**marked, result: { value: 5 })).to include(created: 0)
+    expect(integration).not_to have_received(:evaluate_relationship)
+    allow(integration).to receive(:evaluate_relationship) do
+      parent.update(results: Legion::JSON.dump({ value: 6 }))
+      { wrapped: true, allowed: true, result: { mapped: 7 }, signal_id: 123 }
+    end
+    expect(runner.check_subtasks(**marked, result: { value: 42 })).to include(created: 0)
+    expect(integration).not_to have_received(:attach_task)
+    expect(Legion::Data::Model::Task.where(parent_id: parent.id)).to be_empty
+  end
+
   it 'ignores late completion deliveries for unsuccessful terminal parents before evaluating a relationship' do
     parent = Legion::Data::Model::Task[fixture[:parent][:id]]
     statuses = Legion::Data::Model::Task::TERMINAL_STATUSES - %w[task.completed completed complete]

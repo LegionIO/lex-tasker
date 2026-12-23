@@ -83,8 +83,8 @@ RSpec.configure do |config|
   end
   config.around do |example|
     Legion::Settings.with_overlay(data: { connected: true }, transport: { messages: { encrypt: false } }) do
-      if example.metadata[:concurrent_dispatch]
-        # A transaction held by the example thread prevents the SQLite workers from acquiring the test connection.
+      if example.metadata[:concurrent_dispatch] || example.metadata[:committed_updates]
+        # These examples need real commits or independent SQLite workers. They clean up their own fixtures.
         example.run
       else
         TASKER_SPEC_DB.transaction(rollback: :always, auto_savepoint: true) { example.run }

@@ -2,6 +2,7 @@
 
 require 'spec_helper'
 require 'legion/extensions/tasker/runners/check_subtask'
+require 'legion/transport/messages/check_subtask'
 
 RSpec.describe Legion::Extensions::Tasker::Runners::CheckSubtask do
   subject(:runner) { described_class }
@@ -96,5 +97,91 @@ RSpec.describe Legion::Extensions::Tasker::Runners::CheckSubtask do
     Legion::Data::Model::Task[fixture[:parent][:id]].update(cancelled_at: Time.now)
     expect(runner.check_subtasks(**completion_options(fixture: fixture))).to include(subtasks: 0, status: 'task.cancelled')
     expect(Legion::Data::Model::Task.where(parent_id: fixture[:parent][:id]).count).to eq(0)
+  end
+
+  context 'when the worker requires a committed parent' do
+    let(:fixture) { seed_relationship }
+    let(:parent) { Legion::Data::Model::Task[fixture[:parent][:id]] }
+    let(:options) { completion_options(fixture: fixture, required_parent_status: 'task.completed') }
+
+    it 'lets the subscription retry an early check before any child or Synapse evaluation' do
+      parent.update(status: 'task.running')
+      check = Legion::Transport::Messages::CheckSubtask.new(**options)
+      delivery = Legion::JSON.load(check.encode_message).merge(check.headers.transform_keys(&:to_sym))
+      expect(check.routing_key).to eq('task.subtask.check')
+      expect(delivery).to include(required_parent_status: 'task.completed')
+      expect(runner).not_to receive(:find_subtasks)
+      expect { runner.check_subtasks(**delivery) }.to raise_error(RuntimeError, /awaiting completion/)
+      expect(Legion::Data::Model::Task.where(parent_id: parent.id)).to be_empty
+      expect(@received).to be_empty
+    end
+
+    it 'accepts the same delivery after the update and strips execution ownership from its child' do
+      TASKER_SPEC_DB.alter_table(:tasks) { add_column :execution_token, String }
+      Legion::Data::Model::Task.where(id: parent.id).update(status: 'task.running', execution_token: 'current')
+      delivery = options.merge(execution_token: 'current', attempt_id: 'attempt')
+      expect { runner.check_subtasks(**delivery) }.to raise_error(RuntimeError, /awaiting completion/)
+      Legion::Data::Model::Task.where(id: parent.id).update(status: 'task.completed')
+      expect(runner.check_subtasks(**delivery)).to include(created: 1)
+      expect(runner.check_subtasks(**delivery)).to include(created: 0)
+      expect(@received.pop(timeout: 5).keys).not_to include(:required_parent_status, :execution_token, :attempt_id)
+      expect(@received).to be_empty
+    end
+
+    it 'honors cancellation or failure between an early check and redelivery' do
+      parent.update(status: 'task.running')
+      expect { runner.check_subtasks(**options) }.to raise_error(RuntimeError, /awaiting completion/)
+      %w[task.cancelled task.failed task.skipped task.exception].each do |status|
+        parent.update(status: status)
+        expect(runner.check_subtasks(**options)).to include(status: status, created: 0)
+      end
+      expect(@received).to be_empty
+    end
+
+    it 'drops stale or mismatched checks before task creation' do
+      TASKER_SPEC_DB.alter_table(:tasks) { add_column :execution_token, String }
+      Legion::Data::Model::Task.where(id: parent.id).update(tenant_id: 'tenant', execution_token: 'current')
+      input = options.merge(execution_token: 'current')
+      [{ execution_token: 'previous' }, { tenant_id: 'other' }, { task_id: nil }, { required_parent_status: 'task.queued' }].each do |conflict|
+        expect(runner.check_subtasks(**input, **conflict)).to include(reason: :parent_mismatch, subtasks: 0)
+      end
+      parent.update(function_id: fixture[:action].id)
+      expect(runner.check_subtasks(**input)).to include(reason: :parent_mismatch, subtasks: 0)
+      expect(@received).to be_empty
+    end
+
+    it 'keeps accepting a legacy delivery without a completion prerequisite' do
+      parent.update(status: 'task.running')
+      expect(runner.check_subtasks(**options.except(:required_parent_status))).to include(created: 1)
+    end
+
+    it 'accepts an equivalent public result once regardless of key order and rejects later conflicting results' do
+      stored = { nested: { first: 1, second: 2 }, ready: true }
+      parent.update(relationship_id: fixture[:relationship].id, results: Legion::JSON.dump(stored))
+      stale = options.merge(result: { nested: { first: 1, second: 3 }, ready: true }, results: stored)
+      expect(runner.check_subtasks(**stale)).to include(reason: :parent_mismatch, created: 0)
+      expect(@received).to be_empty
+      matching = options.merge(result: { ready: true, nested: { second: 2, first: 1 } })
+      first = runner.check_subtasks(**matching)
+      expect(first).to include(created: 1)
+      expect(runner.check_subtasks(**matching)).to include(created: 0, task_ids: first[:task_ids])
+      expect(runner.check_subtasks(**stale)).to include(created: 0, subtasks: 0)
+      expect(@received.pop(timeout: 5)).to include(args: stored)
+      expect(@received).to be_empty
+      expect(Legion::Data::Model::Task.where(parent_id: parent.id).count).to eq(1)
+    end
+
+    it 'does not inspect a private check against a saved result' do
+      parent.update(relationship_id: fixture[:relationship].id, results: Legion::JSON.dump({ ready: true }))
+      expect(runner).not_to receive(:json_load)
+      expect(runner).not_to receive(:find_subtasks)
+      expect(runner.check_subtasks(**options, gaia_private: true)).to include(created: 0, subtasks: 0)
+    end
+
+    it 'retains legacy behavior for a completed relationship with only a stored status' do
+      parent.update(relationship_id: fixture[:relationship].id)
+      expect(runner.check_subtasks(**options)).to include(created: 1)
+      expect(runner.check_subtasks(**options)).to include(created: 0)
+    end
   end
 end

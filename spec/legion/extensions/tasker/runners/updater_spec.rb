@@ -2,6 +2,7 @@
 
 require 'spec_helper'
 require 'legion/extensions/tasker/runners/updater'
+require 'legion/transport/messages/task_update'
 
 RSpec.describe Legion::Extensions::Tasker::Runners::Updater do
   subject(:runner) { described_class }
@@ -91,5 +92,109 @@ RSpec.describe Legion::Extensions::Tasker::Runners::Updater do
     expect { runner.update_status(task_id: task.id, status: 'task.completed') }.to raise_error(Sequel::DatabaseError, /task update rejected/)
   ensure
     TASKER_SPEC_DB.run('DROP TRIGGER IF EXISTS reject_task_update')
+  end
+
+  context 'with a remote runner outcome' do
+    let(:fixture) { seed_relationship }
+    let(:task) { Legion::Data::Model::Task[fixture[:parent][:id]].update(status: 'task.running', tenant_id: 'tenant') }
+    let(:receipt) { { runner_class: 'Example::Source', function: 'produce', gaia_private: false, attempt_id: 'attempt' } }
+    let(:options) { { task_id: task.id, status: 'task.completed', tenant_id: 'tenant', runner_outcome: receipt } }
+
+    before { stub_const('Legion::Events', spy('Events')) }
+
+    it 'rejects an unverified runner, function, tenant or privacy flag before writing anything' do
+      [nil, {}, receipt.except(:gaia_private), receipt.merge(gaia_private: 'false'),
+       receipt.merge(runner_class: 'Example::Target'), receipt.merge(function: 'consume')].each do |invalid|
+        expect(runner.update_status(**options, runner_outcome: invalid)).to include(changed: false, reason: :outcome_mismatch)
+      end
+      expect(runner.update_status(**options, tenant_id: 'other')).to include(changed: false, reason: :outcome_mismatch)
+      task.update(function_id: nil)
+      expect(runner.update_status(**options)).to include(changed: false, reason: :outcome_mismatch)
+      expect(task.refresh[:status]).to eq('task.running')
+      expect(Legion::Events).not_to have_received(:emit)
+    end
+
+    it 'rejects stale ownership on a schema with an execution token' do
+      TASKER_SPEC_DB.alter_table(:tasks) { add_column :execution_token, String }
+      Legion::Data::Model::Task.where(id: task.id).update(execution_token: 'new')
+      expect(runner.update_status(**options, token: 'old')).to include(changed: false, reason: :token_mismatch)
+      expect(task.refresh[:status]).to eq('task.running')
+    end
+
+    context 'with a committing database', :committed_updates do
+      after do
+        extension_id = fixture[:trigger].runner[:extension_id]
+        Legion::Data::Model::Task.where(id: fixture[:parent][:id]).delete
+        fixture[:relationship].delete
+        Legion::Data::Model::Function.where(id: [fixture[:trigger].id, fixture[:action].id]).delete
+        Legion::Data::Model::Runner.where(extension_id: extension_id).delete
+        Legion::Data::Model::Extension.where(id: extension_id).delete
+      end
+
+      it 'decodes a TaskUpdate and emits one confirmed event, even on redelivery' do
+        update = Legion::Transport::Messages::TaskUpdate.new(**options, results: { value: 42 })
+        delivery = Legion::JSON.load(update.encode_message).merge(update.headers.transform_keys(&:to_sym))
+        expect(update.routing_key).to eq('task.update')
+        expect(delivery[:runner_outcome]).to eq(receipt)
+        expect(runner.update_status(**delivery)).to include(changed: true)
+        expect(runner.update_status(**delivery)).to include(changed: false)
+        expect(Legion::JSON.load(task.refresh[:results])).to eq(value: 42)
+        expect(Legion::Events).to have_received(:emit).with('task.completed', **receipt, task_id: task.id,
+                                                             status: 'task.completed', tenant_id: 'tenant').once
+      end
+
+      it 'waits for the outer commit and discards an outcome rolled back to a savepoint' do
+        task_id = task.id
+        TASKER_SPEC_DB.transaction do
+          TASKER_SPEC_DB.transaction(savepoint: true, rollback: :always) { runner.update_status(**options) }
+          expect(task.refresh[:status]).to eq('task.running')
+          runner.update_status(**options, status: 'task.exception')
+          expect(Legion::Events).not_to have_received(:emit)
+        end
+        expect(Legion::Events).to have_received(:emit).once.with('task.failed', hash_including(task_id: task_id, status: 'task.exception'))
+      end
+
+      it 'does not report a result superseded before commit' do
+        TASKER_SPEC_DB.transaction do
+          runner.update_status(**options)
+          task.update(status: 'task.cancelled', cancelled_at: Time.now)
+        end
+        expect(Legion::Events).not_to have_received(:emit)
+      end
+
+      it 'keeps the committed identity and status when a caller reuses the delivery before commit' do
+        task_id = task.id
+        attempt = +'original-attempt'
+        TASKER_SPEC_DB.transaction do
+          reply = runner.update_status(**options, status: +'task.completed', runner_outcome: receipt.merge(attempt_id: attempt))
+          attempt.replace('next-attempt')
+          reply[:updates][:status].replace('task.cancelled')
+        end
+        expect(Legion::Events).to have_received(:emit).with('task.completed', hash_including(task_id: task_id, attempt_id: 'original-attempt'))
+      end
+
+      it 'reports the persisted cancellation without writing a late result' do
+        task.update(cancelled_at: Time.now)
+        expect(runner.update_status(**options, results: { stale: true })).to include(changed: true)
+        expect(task.refresh.values).to include(status: 'task.cancelled', results: nil)
+        expect(Legion::Events).to have_received(:emit).once.with('task.cancelled', hash_including(status: 'task.cancelled'))
+      end
+
+      it 'preserves a private skip and omits an absent attempt ID from the event' do
+        runner.update_status(**options, status: 'task.skipped', results: { ignored: true },
+                                        runner_outcome: receipt.except(:attempt_id).merge(gaia_private: true))
+        expect(task.refresh.values).to include(status: 'task.skipped', results: nil)
+        expect(Legion::Events).to have_received(:emit).with('task.skipped', task_id: task.id, status: 'task.skipped',
+                                                                           runner_class: 'Example::Source', function: 'produce',
+                                                                           tenant_id: 'tenant', gaia_private: true)
+      end
+
+      it 'does not emit for an unmarked status update or a late completion of that task' do
+        runner.update_status(task_id: task.id, status: 'task.failed')
+        expect(runner.update_status(**options)).to include(changed: false)
+        expect(task.refresh[:status]).to eq('task.failed')
+        expect(Legion::Events).not_to have_received(:emit)
+      end
+    end
   end
 end

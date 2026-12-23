@@ -3,6 +3,8 @@
 ## [0.4.1] - 2026-12-23
 
 ### Added
+- Honor `required_parent_status: 'task.completed'` on tracked checks. Ask the subscription to retry early checks. Compare stored public relationship results before evaluation and child creation. Preserve unmarked deliveries and polls.
+- Validate optional `runner_outcome` metadata against the task's registered function and runner. Report the persisted status to the host only after a successful commit. Ignore duplicates and stale execution tokens.
 - Evaluate opted-in Synapse relationships before creating children. Keep accepted signal IDs with delayed work, attach each signal to the target task before publication and leave downstream outcome recording to Synapse (LegionIO/lex-synapse#18).
 - Pass the original runner arguments and a stable evaluation key for each tracked relationship result so Synapse can identify repeats before a child exists.
 
