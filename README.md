@@ -32,6 +32,8 @@ The database and broker operate independently. A crash between the status update
 
 The periodic wakeup and delayed fetch share a database query for eligible tasks. Future children wait without loading their payloads into Ruby. A cancellation or an expired parent can end the wait early. The worker checks the stored delay and deadlines again before delivery.
 
+Tasker checks for cancellation and unsuccessful terminal states before evaluating a relationship and again when inserting the child. A cancellation timestamp settles a pending task as `task.cancelled`. Later deliveries cannot replace a finalized task's arguments, payload or results, even if the update omits its status.
+
 ## Optional Synapse routing
 
 Load [lex-synapse](https://github.com/LegionIO/lex-synapse) to evaluate explicitly wrapped relationships before creating their child tasks. An accepted evaluation supplies the child arguments directly and skips the ordinary condition and transformation stages. Synapse output must be a Hash.

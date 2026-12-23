@@ -3,6 +3,7 @@
 require 'spec_helper'
 require 'legion/extensions/tasker/runners/check_subtask'
 require 'legion/extensions/tasker/runners/fetch_delayed'
+require 'legion/extensions/tasker/runners/updater'
 
 RSpec.describe 'Optional synapse relationship integration' do
   let(:integration) { double('SynapseIntegration') }
@@ -68,6 +69,69 @@ RSpec.describe 'Optional synapse relationship integration' do
     end
     expect(runner.check_subtasks(**options)).to include(subtasks: 0, created: 0)
     expect(integration).not_to have_received(:attach_task)
+  end
+
+  it 'ignores late completion deliveries for unsuccessful terminal parents before evaluating a relationship' do
+    parent = Legion::Data::Model::Task[fixture[:parent][:id]]
+    statuses = Legion::Data::Model::Task::TERMINAL_STATUSES - %w[task.completed completed complete]
+    statuses.each do |status|
+      parent.update(status: status)
+      expect(runner.check_subtasks(**options)).to include(subtasks: 0, created: 0)
+    end
+    expect(integration).not_to have_received(:evaluate_relationship)
+    expect(Legion::Data::Model::Task.where(parent_id: parent.id)).to be_empty
+  end
+
+  it 'rechecks a terminal status set during evaluation before creating a child or attaching a signal' do
+    allow(integration).to receive(:evaluate_relationship) do
+      Legion::Data::Model::Task[fixture[:parent][:id]].update(status: 'task.skipped')
+      { wrapped: true, allowed: true, result: { mapped: 7 }, signal_id: 123 }
+    end
+    expect(runner.check_subtasks(**options)).to include(created: 0)
+    expect(runner.check_subtasks(**options)).to include(created: 0, status: 'task.skipped')
+    expect(integration).to have_received(:evaluate_relationship).once
+    expect(integration).not_to have_received(:attach_task)
+    expect(Legion::Data::Model::Task.where(parent_id: fixture[:parent][:id])).to be_empty
+  end
+
+  it 'keeps successful legacy completion redelivery idempotent' do
+    receiver = bind_task_receiver(exchange: 'example')
+    parent = Legion::Data::Model::Task[fixture[:parent][:id]]
+    parent.update(status: 'complete')
+    first = runner.check_subtasks(**options)
+    parent.update(status: 'completed')
+    expect(runner.check_subtasks(**options)).to include(created: 0, task_ids: first[:task_ids])
+    expect(receiver.pop(timeout: 5)).to include(task_id: first[:task_ids].first)
+    expect(receiver).to be_empty
+    expect(integration).to have_received(:evaluate_relationship).once
+  end
+
+  it 'rechecks a rolled back cancellation on retry and dispatches the successful parent once' do
+    receiver = bind_task_receiver(exchange: 'example')
+    parent = Legion::Data::Model::Task[fixture[:parent][:id]]
+    TASKER_SPEC_DB.transaction(savepoint: true, rollback: :always) do
+      parent.update(status: 'task.cancelled', cancelled_at: Time.now)
+      expect(runner.check_subtasks(**options)).to include(created: 0, status: 'task.cancelled')
+      expect(integration).not_to have_received(:evaluate_relationship)
+    end
+    expect(parent.refresh[:status]).to eq('task.completed')
+    expect(runner.check_subtasks(**options)).to include(created: 1)
+    expect(runner.check_subtasks(**options)).to include(created: 0)
+    expect(integration).to have_received(:evaluate_relationship).once
+    expect(receiver.size).to eq(1)
+  end
+
+  it 'does not revive a skipped child when a rejected initial delivery is retried' do
+    expect { runner.check_subtasks(**options) }.to raise_error(Legion::Transport::PublishRejected)
+    child = Legion::Data::Model::Task.first(parent_id: fixture[:parent][:id])
+    Legion::Extensions::Tasker::Runners::Updater.update_status(task_id: child.id, status: 'task.skipped', results: { valid: false })
+    final = child.refresh.values.dup
+    receiver = bind_task_receiver(exchange: 'example')
+    expect(runner.check_subtasks(**options)).to include(created: 0, task_ids: [child.id])
+    expect(delayed.fetch).to include(dispatched: 0)
+    expect(child.refresh.values).to eq(final)
+    expect(receiver).to be_empty
+    expect(integration).to have_received(:evaluate_relationship).once
   end
 
   it 'keeps the ordinary conditions and transformation for an unwrapped relationship' do

@@ -47,6 +47,40 @@ RSpec.describe Legion::Extensions::Tasker::Runners::Updater do
     expect(task[:cancelled_at]).to be_within(0.01).of(now)
   end
 
+  it 'finishes a timestamp-only cancellation and ignores late results, including metadata-only updates' do
+    task = Legion::Data::Model::Task.create(status: 'task.running', payload: '{"value":1}')
+    expect(runner.update_status(task_id: task.id, cancelled_at: Time.now, results: { reason: 'cancelled' })).to include(changed: true)
+    snapshot = task.refresh.values.dup
+    expect(snapshot[:status]).to eq('task.cancelled')
+    expect(Legion::JSON.load(snapshot[:results])).to eq(reason: 'cancelled')
+    expect(runner.update_status(task_id: task.id, status: 'task.completed', results: { late: true })).to include(changed: false)
+    expect(runner.update_status(task_id: task.id, cancelled_at: nil, payload: {}, results: {})).to include(changed: false)
+    expect(task.refresh.values).to eq(snapshot)
+  end
+
+  it 'preserves a cancellation marker set by another writer when a late completion arrives' do
+    task = Legion::Data::Model::Task.create(status: 'task.running', cancelled_at: Time.now, results: '{"prior":true}')
+    expect(runner.update_status(task_id: task.id, status: 'task.completed', results: { late: true })).to include(changed: true)
+    expect(task.refresh.values).to include(status: 'task.cancelled', results: '{"prior":true}')
+    expect(runner.update_status(task_id: task.id, status: 'task.completed')).to include(changed: false)
+  end
+
+  it 'leaves the original skipped row intact when a result arrives without a status' do
+    task = Legion::Data::Model::Task.create(status: 'task.skipped', results: '{"valid":false}')
+    expect(runner.update_status(task_id: task.id, results: { late: true }, function_args: { value: 1 })).to include(changed: false)
+    expect(task.refresh.values).to include(status: 'task.skipped', results: '{"valid":false}', function_args: nil)
+  end
+
+  it 'still requires a matching token on databases that retain the legacy column' do
+    TASKER_SPEC_DB.alter_table(:tasks) { add_column :execution_token, String }
+    task = Legion::Data::Model::Task.create(status: 'task.running')
+    Legion::Data::Model::Task.where(id: task.id).update(execution_token: 'expected')
+    refusal = runner.update_status(task_id: task.id, status: 'task.completed', token: 'other')
+    expect(refusal).to include(success: false, changed: false, reason: :token_mismatch)
+    expect(task.refresh[:status]).to eq('task.running')
+    expect(runner.update_status(task_id: task.id, status: 'task.completed', token: 'expected')).to include(changed: true)
+  end
+
   it 'reports a missing task without creating a replacement' do
     expect(runner.update_status(task_id: -1, status: 'task.completed')).to include(success: false, changed: false, reason: :missing)
   end

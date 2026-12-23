@@ -16,7 +16,7 @@ module Legion
             return { success: true, subtasks: 0, created: 0 } unless trigger
 
             parent = tasker_parent(task_id: opts[:task_id])
-            blocked = tasker_blocked_status(task: parent) || tasker_blocked_status(task: opts)
+            blocked = tasker_parent_stop(task: parent) || tasker_parent_stop(task: opts)
             return { success: true, subtasks: 0, created: 0, status: blocked } if blocked
 
             relationships = find_subtasks(trigger_id: trigger[:function_id]).select do |relationship|
@@ -47,6 +47,17 @@ module Legion
             raise ArgumentError, 'subtask parent does not exist' unless parent
 
             parent.values
+          end
+
+          def tasker_parent_stop(task:)
+            blocked = tasker_blocked_status(task: task)
+            return blocked if blocked
+
+            status = task[:status]
+            return unless task_terminal_status?(status: status)
+            return if [task_status(name: :completed), 'complete', 'completed'].include?(status)
+
+            status
           end
 
           def tasker_child_depth(parent:, context:, count:)
@@ -130,7 +141,7 @@ module Legion
               if key
                 parent = model.where(id: values[:parent_id]).for_update.first
                 raise ArgumentError, 'subtask parent does not exist' unless parent
-                next if tasker_blocked_status(task: parent.values)
+                next if tasker_parent_stop(task: parent.values)
 
                 existing = tasker_existing_child(key: key)
                 next { created: false, task: existing } if existing

@@ -13,6 +13,7 @@
 - Check for due work before sending confirmed delayed wakeups. Honor stored deadlines, CLI argument-only tasks and historical relationship snapshots.
 - Select due children and cancelled or expired parents in a single query so a backlog of future work no longer causes a lookup for every parent.
 - Attach a delayed Synapse signal when creating its child so a cancellation, expiry or blocked destination can be reconciled before first delivery. Verify the same attachment again before publishing.
+- Ignore late completions for skipped, cancelled and other unsuccessful terminal parents. Check the parent before evaluation and again at child creation. Keep cancellation markers and finalized task values intact on late updates.
 - Preserve tasks referenced by schedule logs or occurrences. Apply the purge limit after removing these tasks from consideration.
 - Keep migration numbers 001 and 002. Verify delayed envelopes without rewriting stored tasks and preserve guarded rollback for previously converted records.
 
