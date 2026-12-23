@@ -5,19 +5,34 @@ require 'legion/extensions/tasker/client'
 require 'legion/extensions/tasker/runners/task_manager'
 
 RSpec.describe Legion::Extensions::Tasker::Client do
-  it 'finds persisted delayed work despite obsolete local status overrides' do
+  it 'uses injected models for the original lookup names, including symbol functions and delayed routing metadata' do
+    fixture = seed_relationship(delay: 30)
+    task = Legion::Data::Model::Task.create(function_id: fixture[:action].id, relationship_id: fixture[:relationship].id, status: 'task.delayed')
+    models = Module.new
+    models.const_set(:Function, Class.new(Legion::Data::Model::Function))
+    models.const_set(:Relationship, Legion::Data::Model::Relationship)
+    models.const_set(:Task, Legion::Data::Model::Task)
+    expect(models::Function).to receive(:join).and_call_original
+    client = described_class.new(data_model: models)
+    expect(client.models_class).to eq(models)
+    expect(described_class.new.models_class).to eq(Legion::Data::Model)
+    expect(client.settings.fetch(:options)).to eq({})
+    trigger = client.find_trigger(runner_class: 'Example::Source', function: :produce)
+    expect(trigger).to include(function_id: fixture[:trigger].id, namespace: 'Example::Source')
+    expect(client.find_subtasks(trigger_id: fixture[:trigger].id).first).to include(namespace: 'Example::Target')
+    expect(client.find_delayed).to match([hash_including(id: task.id, relationship_delay: 30, function_name: 'consume',
+                                                         runner_class: 'Example::Target', runner_routing_key: 'example.target.consume')])
+  end
+
+  it 'returns delayed task rows as plain hashes' do
     fixture = seed_relationship
-    task = Legion::Data::TaskExecution.create_task(values:          { function_id: fixture[:action].id, status: 'task.delayed' },
-                                                   idempotency_key: 'canonical-delayed')[:task]
-    Legion::Settings.with_overlay(task_execution: { statuses: { delayed: 'custom.delayed' } }) do
-      expect(described_class.new.find_delayed.map { |row| row[:id] }.to_a).to eq([task[:id]])
-    end
+    task = Legion::Data::Model::Task.create(function_id: fixture[:action].id, status: 'task.delayed')
+    expect(described_class.new.tasker_find_delayed.to_a).to eq([task.values])
   end
 
   it 'preserves disabled queued recovery during client initialization and observes later policy changes' do
     now = Time.now
-    task = Legion::Data::TaskExecution.create_task(values:          { created: now - 7200, status: 'task.queued' },
-                                                   idempotency_key: 'disabled-recovery')[:task]
+    task = Legion::Data::Model::Task.create(created: now - 7200, status: 'task.queued').values
     Legion::Settings[:extensions][:tasker][:housekeeping][:queued_statuses] = []
     described_class.new
     manager = Legion::Extensions::Tasker::Runners::TaskManager

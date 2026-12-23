@@ -6,40 +6,92 @@ require 'legion/extensions/tasker/runners/task_manager'
 RSpec.describe Legion::Extensions::Tasker::Runners::TaskManager do
   subject(:runner) { described_class }
 
-  it 'expires only aged unowned queue work and leaves a completed result intact' do
+  it 'retains the original age units in days for purging and hours for queued expiry' do
+    now = Time.now
+    old = Legion::Data::Model::Task.create(created: now - (3 * 86_400), status: 'task.completed')
+    recent = Legion::Data::Model::Task.create(created: now - 86_400, status: 'task.completed')
+    stale = Legion::Data::Model::Task.create(created: now - 10_800, status: 'task.queued')
+    fresh = Legion::Data::Model::Task.create(created: now - 5400, status: 'task.queued')
+    expect(runner.purge_old(age: 2, now: now)).to include(deleted: 1)
+    expect(Legion::Data::Model::Task[old.id]).to be_nil
+    expect(recent.refresh[:status]).to eq('task.completed')
+    expect(runner.expire_queued(age: 2, now: now)).to include(expired: 1)
+    expect(stale.refresh[:status]).to eq('task.expired')
+    expect(fresh.refresh[:status]).to eq('task.queued')
+  end
+
+  it 'limits wildcard cleanup to terminal records even for the old age keyword' do
+    now = Time.now
+    active = Legion::Data::Model::Task.create(created: now - (3 * 86_400), status: 'task.running')
+    Legion::Data::Model::Task.create(created: now - (3 * 86_400), status: 'task.failed')
+    expect(runner.purge_old(age: 1, status: '*', now: now)).to include(deleted: 1)
+    expect(active.refresh[:status]).to eq('task.running')
+  end
+
+  it 'stores the CLI delay in seconds' do
+    result = runner.generate_task_id(function_id: nil, status: 'task.delayed', args: { message: 'later' }, delay: 30)
+    expect(Legion::Data::Model::Task[result[:task_id]][:task_delay]).to eq(30)
+  end
+
+  it 'creates one task with serialized arguments and payload' do
+    result = nil
+    expect do
+      result = runner.generate_task_id(function_id: nil, args: { value: 42 }, payload: { source: 'message' })
+    end.to change(Legion::Data::Model::Task, :count).by(1)
+    task = Legion::Data::Model::Task[result[:task_id]]
+    expect(result).to include(success: true, task_id: task.id)
+    expect(Legion::JSON.load(task[:function_args])).to eq(value: 42)
+    expect(Legion::JSON.load(task[:payload])).to eq(source: 'message')
+  end
+
+  it 'preserves already serialized arguments and payload without encoding them twice' do
+    result = runner.generate_task_id(function_id: nil, args: '{"value":42}', payload: '{"source":"message"}')
+    task = Legion::Data::Model::Task[result[:task_id]]
+    expect(Legion::JSON.load(task[:function_args])).to eq(value: 42)
+    expect(Legion::JSON.load(task[:payload])).to eq(source: 'message')
+  end
+
+  it 'propagates database insert failures to the persistence consumer' do
+    TASKER_SPEC_DB.run("CREATE TRIGGER reject_task_insert BEFORE INSERT ON tasks BEGIN SELECT RAISE(FAIL, 'task write rejected'); END")
+    expect { runner.generate_task_id(function_id: nil) }.to raise_error(Sequel::DatabaseError, /task write rejected/)
+  ensure
+    TASKER_SPEC_DB.run('DROP TRIGGER IF EXISTS reject_task_insert')
+  end
+
+  it 'expires only aged queued work and leaves completed and fresh tasks intact' do
     aged = Time.now - 7200
-    queued = Legion::Data::TaskExecution.create_task(values: { created: aged, status: 'transformer.queued' }, idempotency_key: 'queued')[:task]
-    complete = Legion::Data::TaskExecution.create_task(values: { created: aged, status: 'task.completed' }, idempotency_key: 'done')[:task]
-    fresh = Legion::Data::TaskExecution.create_task(values: {}, idempotency_key: 'fresh')[:task]
+    queued = Legion::Data::Model::Task.create(created: aged, status: 'transformer.queued')
+    complete = Legion::Data::Model::Task.create(created: aged, status: 'task.completed')
+    fresh = Legion::Data::Model::Task.create(status: 'task.queued')
 
     expect(runner.expire_queued).to include(expired: 1)
-    expect(Legion::Data::Model::Task[queued[:id]][:status]).to eq('task.expired')
-    expect(Legion::Data::Model::Task[complete[:id]][:status]).to eq('task.completed')
-    expect(Legion::Data::Model::Task[fresh[:id]][:status]).to eq('task.queued')
+    expect(queued.refresh[:status]).to eq('task.expired')
+    expect(complete.refresh[:status]).to eq('task.completed')
+    expect(fresh.refresh[:status]).to eq('task.queued')
   end
 
-  it 'marks abandoned running effects unknown without claiming another attempt' do
-    task = Legion::Data::TaskExecution.create_task(values: {}, idempotency_key: 'abandoned')[:task]
-    Legion::Data::TaskExecution.claim_task(task_id: task[:id], owner: 'lost', now: Time.now - 120)
-    expect(runner.recover_running).to include(unknown: 1)
-    expect(Legion::Data::Model::Task[task[:id]][:status]).to eq('task.unknown')
-    expect(TASKER_SPEC_DB[:task_attempts].where(task_id: task[:id]).count).to eq(1)
-    expect(Legion::Data::TaskExecution.claim_task(task_id: task[:id], owner: 'replacement')[:claimed]).to be(false)
+  it 'does not expire a task that completes after queued work is selected' do
+    first = Legion::Data::Model::Task.create(created: Time.now - 7200, status: 'task.queued')
+    second = Legion::Data::Model::Task.create(created: Time.now - 7200, status: 'task.queued')
+    TASKER_SPEC_DB.run("CREATE TRIGGER complete_selected AFTER UPDATE ON tasks WHEN NEW.id = #{first.id} AND NEW.status = 'task.expired' " \
+                       "BEGIN UPDATE tasks SET status = 'task.completed' WHERE id = #{second.id}; END")
+    expect(runner.expire_queued).to include(expired: 1, cancelled: 0)
+    expect(first.refresh[:status]).to eq('task.expired')
+    expect(second.refresh[:status]).to eq('task.completed')
+  ensure
+    TASKER_SPEC_DB.run('DROP TRIGGER IF EXISTS complete_selected')
   end
 
-  it 'retains undelivered continuations despite divergent local task and dispatch status settings' do
+  it 'purges aged terminal tasks without removing active or recent work' do
     aged = Time.now - 7200
-    pending = Legion::Data::TaskExecution.create_task(values: { created: aged, status: 'task.completed' }, idempotency_key: 'pending')[:task]
-    deleted = Legion::Data::TaskExecution.create_task(values: { created: aged, status: 'task.completed' }, idempotency_key: 'delivered')[:task]
-    Legion::Data::TaskExecution.enqueue_dispatch(event_key: 'pending-check', message_type: 'check_subtask', options: {}, task_id: pending[:id])
+    deleted = Legion::Data::Model::Task.create(created: aged, status: 'task.completed')
+    active = Legion::Data::Model::Task.create(created: aged, status: 'task.running')
+    recent = Legion::Data::Model::Task.create(status: 'task.completed')
 
-    Legion::Settings.with_overlay(task_execution: { statuses: { completed: 'local.completed' }, terminal_statuses: [],
-                                                  outbox: { statuses: { pending: 'local.pending', claimed: 'local.claimed' } } },
-                                  data:           { task_execution: { outbox: { statuses: { pending: 'other.pending', claimed: 'other.claimed' } } } }) do
-      expect(runner.purge_old(age_seconds: 3600)).to include(deleted: 1)
-    end
-    expect(Legion::Data::Model::Task[pending[:id]]).not_to be_nil
-    expect(Legion::Data::Model::Task[deleted[:id]]).to be_nil
+    expect(runner.purge_old(age_seconds: 3600)).to include(deleted: 1)
+    expect(Legion::Data::Model::Task[deleted.id]).to be_nil
+    expect(Legion::Data::Model::Task[active.id]).not_to be_nil
+    expect(Legion::Data::Model::Task[recent.id]).not_to be_nil
     expect { runner.purge_old(status: 'task.running') }.to raise_error(ArgumentError, /terminal/)
   end
 end

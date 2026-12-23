@@ -1,9 +1,19 @@
 # Changelog
 
-## [0.4.1] - 2026-11-19
+## [0.4.1] - 2026-12-23
+
+### Added
+- Evaluate opted-in Synapse relationships before creating children. Keep accepted signal IDs with delayed work, attach each signal to the target task before publication and leave downstream outcome recording to Synapse (LegionIO/lex-synapse#18).
 
 ### Fixed
-- Evaluate opt-in synapse relationships before child creation, retain child idempotency and delayed payloads, and durably correlate signals before outbox publication (fixes LegionIO/lex-synapse#18 with its companion PR).
+- Restore the published client lookup names, injected model namespace, direct transport require paths and housekeeping `age:` units. Keep `age_seconds:` for callers using seconds.
+- Load the five task subscriptions on the standard actor DSL. Accept untracked poll results, symbol function names and the runner's original arguments. Respect registered routing keys and keep disabled and local-only actions off the broker.
+- Reuse stored children on redelivery, guard concurrent publication and retry failed handoffs with the same task ID and signal. Preserve terminal results when stale status updates arrive.
+- Check for due work before sending confirmed delayed wakeups. Honor stored deadlines, CLI argument-only tasks and historical relationship snapshots.
+- Keep migration numbers 001 and 002. Verify delayed envelopes without rewriting stored tasks and preserve guarded rollback for previously converted records.
+
+### Changed
+- Use the published Data task model and Transport task protocol. Remove the dependency on unreleased execution leases, dispatch tables and companion CI pins.
 
 ## [0.4.0] - 2026-10-30
 

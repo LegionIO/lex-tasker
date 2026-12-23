@@ -1,8 +1,11 @@
 # frozen_string_literal: true
 
 require 'legion/extensions/tasker'
+require 'legion/extensions/tasker/helpers/delayed_dispatch'
 require 'legion/data'
-require 'legion/data/task_execution'
+require 'legion/transport'
+require 'legion/transport/messages/dynamic'
+require 'legion/transport/messages/subtask'
 require 'legion/json/helper'
 require 'time'
 
@@ -11,44 +14,80 @@ module Legion
     module Tasker
       module Helpers
         module TaskFinder
+          include Legion::Extensions::Tasker::Helpers::DelayedDispatch
           include Legion::Logging::Helper
-          include Legion::Transport::TaskProtocol::Helper
+          include Legion::Transport::Task::Protocol::Helper
           include Legion::JSON::Helper
 
           def find_trigger(runner_class:, function:, **)
-            row = Legion::Data::Model::Function
+            row = tasker_models::Function
                   .join(:runners, id: :runner_id)
-                  .where(Sequel[:functions][:name] => function, Sequel[:runners][:namespace] => runner_class.to_s)
-                  .select(Sequel[:functions][:id].as(:function_id), Sequel[:functions][:runner_id])
+                  .where(Sequel[:functions][:name] => function.to_s, Sequel[:runners][:namespace] => runner_class.to_s)
+                  .select(Sequel[:functions][:id].as(:function_id), Sequel[:functions][:runner_id], Sequel[:runners][:namespace])
                   .first
             row&.values&.dup
           end
 
+          alias tasker_find_trigger find_trigger
+
           def find_subtasks(trigger_id:, **)
-            Legion::Data::Model::Relationship
+            tasker_models::Relationship
               .join(:functions, id: :action_id)
               .join(:runners, id: Sequel[:functions][:runner_id])
               .join(:extensions, id: Sequel[:runners][:extension_id])
-              .where(Sequel[:relationships][:trigger_id] => trigger_id, Sequel[:relationships][:active] => true)
+              .where(Sequel[:relationships][:trigger_id] => trigger_id, Sequel[:relationships][:active] => true,
+                     Sequel[:functions][:active] => true, Sequel[:functions][:remote_invocable] => true,
+                     Sequel[:runners][:active] => true, Sequel[:extensions][:active] => true)
               .select_all(:relationships)
               .select_append(Sequel[:relationships][:id].as(:relationship_id),
-                             Sequel[:runners][:id].as(:runner_id), Sequel[:runners][:queue],
+                             Sequel[:runners][:id].as(:runner_id), Sequel[:runners][:queue], Sequel[:runners][:routing_key],
+                             Sequel[:runners][:namespace],
                              Sequel[:runners][:namespace].as(:runner_class),
                              Sequel[:functions][:id].as(:function_id), Sequel[:functions][:name].as(:function),
                              Sequel[:extensions][:exchange])
               .order(Sequel[:relationships][:id]).all.map do |row|
                 values = row.values.dup
-                values[:runner_routing_key] = "#{values[:exchange]}.#{values[:queue]}.#{values[:function]}"
+                values[:runner_routing_key] = tasker_target_route(target: values, function: values[:function])
                 values
               end
           end
 
+          alias tasker_find_subtasks find_subtasks
+
           def find_delayed(**)
-            Legion::Data::Model::Task.where(status: task_status(name: :delayed))
-                                     .order(:created, :id).to_enum(:each).lazy.map { |row| row.values.dup }
+            tasker_models::Task
+              .left_join(:functions, id: :function_id)
+              .left_join(:runners, id: Sequel[:functions][:runner_id])
+              .left_join(:extensions, id: Sequel[:runners][:extension_id])
+              .left_join(:relationships, id: Sequel[:tasks][:relationship_id])
+              .where(Sequel[:tasks][:status] => task_status(name: :delayed))
+              .select_all(:tasks)
+              .select_append(Sequel[:relationships][:delay].as(:relationship_delay), Sequel[:relationships][:chain_id],
+                             Sequel[:functions][:name].as(:function_name), Sequel[:runners][:namespace].as(:runner_class),
+                             Sequel[:runners][:id].as(:runner_id), Sequel[:runners][:queue], Sequel[:runners][:routing_key], Sequel[:extensions][:exchange])
+              .order(Sequel[:tasks][:created], Sequel[:tasks][:id]).all.map do |row|
+                values = row.values.dup
+                values[:runner_routing_key] = tasker_target_route(target: values, function: values[:function_name]) if values[:function_name]
+                values
+              end
+          end
+
+          def tasker_find_delayed(**)
+            tasker_models::Task.where(status: task_status(name: :delayed))
+                               .order(:created, :id).to_enum(:each).lazy.map { |row| row.values.dup }
           end
 
           private
+
+          def tasker_models
+            @data_model || Legion::Data::Model
+          end
+
+          def tasker_target_route(target:, function:)
+            prefix = target[:routing_key]
+            prefix = "#{target[:exchange]}.#{target[:queue]}" if prefix.to_s.strip.empty?
+            "#{prefix}.#{function}"
+          end
 
           def tasker_delay_seconds(delay:)
             value = delay.nil? ? settings.fetch(:default_delay_seconds) : Float(delay)
@@ -70,7 +109,7 @@ module Legion
           end
 
           def tasker_stage(envelope:)
-            types = Legion::Transport::TaskProtocol::MESSAGE_TYPES
+            types = Legion::Transport::Task::Protocol::MESSAGE_TYPES
             if tasker_template_present?(template: envelope[:conditions])
               { status: task_status(name: :conditioner_queued), routing_key: task_route(name: :conditioner), message_type: types.fetch(:subtask) }
             elsif tasker_template_present?(template: envelope[:transformation], engine: envelope[:engine])
@@ -80,20 +119,54 @@ module Legion
             end
           end
 
-          def tasker_blocked_status(task:, now:)
-            return task_status(name: :cancelled) if task[:cancelled_at] || task[:status] == task_status(name: :cancelled)
-            return task_status(name: :expired) if task[:status] == task_status(name: :expired)
+          def tasker_blocked_status(task:, now: Time.now)
+            return task_status(name: :cancelled) if task[:cancelled_at] || [task_status(name: :cancelled), 'cancelled', 'canceled'].include?(task[:status])
+            return task_status(name: :expired) if [task_status(name: :expired), 'expired', 'timeout', 'timed_out'].include?(task[:status])
 
             deadline = task[:deadline_at]
             deadline = Time.parse(deadline) if deadline.is_a?(String)
             task_status(name: :expired) if deadline && deadline <= now
           end
 
-          def tasker_dispatch_from_task(task:)
-            payload = task[:payload].is_a?(String) ? json_load(task[:payload]) : task[:payload]
-            raise ArgumentError, "task #{task[:id]} has no stored dispatch envelope" unless payload.is_a?(Hash) && payload[:options].is_a?(Hash)
+          def tasker_deliver(task:, dispatch:)
+            model = Legion::Data::Model::Task
+            delayed = task_status(name: :delayed)
+            target = Legion::Data::Model::Function.where(id: task[:function_id], active: true, remote_invocable: true).first
+            unless target && target.runner[:active] && target.runner.extension[:active]
+              model.where(id: task[:id], status: delayed).update(status: task_status(name: :blocked))
+              log.warn("Tasker blocked unavailable destination task_id=#{task[:id]} function_id=#{task[:function_id]}")
+              return false
+            end
+            raise ArgumentError, "task #{task[:id]} has conflicting target IDs" if dispatch[:options][:function_id] != target.id
 
-            payload.merge(options: payload[:options].merge(task_id: task[:id]))
+            type = Legion::Transport::Task::Protocol::MESSAGE_TYPES.key(dispatch[:message_type])
+            stage = { dynamic: :queued, subtask: :conditioner_queued, transform: :transformer_queued }.fetch(type)
+            queued = task_status(name: stage)
+            # A timer and a redelivered completion can both see the same pending task.
+            return false if model.where(id: task[:id], status: delayed, cancelled_at: nil).update(status: queued).zero?
+
+            begin
+              tasker_publish(type: type, options: dispatch.fetch(:options))
+              delivered = true
+            ensure
+              model.where(id: task[:id], status: queued).update(status: delayed) unless delivered
+            end
+            true
+          end
+
+          def tasker_publish(type:, options:)
+            if type == :subtask && !tasker_template_present?(template: options[:transformation], engine: options[:engine])
+              options = options.except(:transformation)
+            end
+            klass = type == :dynamic ? Legion::Transport::Messages::Dynamic : Legion::Transport::Messages::SubTask
+            signal_id = options[:synapse_signal_id]
+            if signal_id
+              raise 'synapse integration unavailable for correlated dispatch' unless defined?(Legion::Extensions::Synapse::Integration)
+
+              Legion::Extensions::Synapse::Integration.attach_task(signal_id: signal_id, task_id: options.fetch(:task_id),
+                                                                   runner_class: options.fetch(:runner_class), function: options.fetch(:function))
+            end
+            klass.new(**options.except(:synapse_signal_id)).publish!
           end
         end
       end
