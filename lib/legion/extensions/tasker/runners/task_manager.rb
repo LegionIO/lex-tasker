@@ -33,8 +33,8 @@ module Legion
             end
             raise ArgumentError, 'purge age must be positive' unless age_seconds.positive?
 
-            ids = Legion::Data::Model::Task.where(status: status).where { created <= now - age_seconds }
-                                                                 .order(:created, :id).limit(limit).select_map(:id)
+            aged = Legion::Data::Model::Task.where(status: status).where { created <= now - age_seconds }
+            ids = aged.order(:created, :id).limit(limit).select_map(:id)
             deleted = Legion::Data::Model::Task.where(id: ids, status: status).delete
             { success: true, deleted: deleted }
           end
@@ -47,8 +47,8 @@ module Legion
 
             limit ||= policy.fetch(:recovery_limit)
             statuses = policy.fetch(:queued_statuses).map { |name| task_status(name: name) }
-            tasks = Legion::Data::Model::Task.where(status: statuses).where { created <= now - age_seconds }
-                                                                     .order(:created, :id).limit(limit).all
+            aged = Legion::Data::Model::Task.where(status: statuses).where { created <= now - age_seconds }
+            tasks = aged.order(:created, :id).limit(limit).all
             counts = { success: true, expired: 0, cancelled: 0 }
             tasks.each do |task|
               status = tasker_blocked_status(task: task.values, now: now) || task_status(name: :expired)
