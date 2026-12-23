@@ -56,6 +56,13 @@ Tasker verifies the attachment before each delivery attempt. A missing integrati
 
 Tasker passes the original runner arguments separately from the individual result. For a tracked parent it also passes an `evaluation_key` built from the parent task, relationship and result index. This lets Synapse recognize a repeated evaluation even when the first result was rejected and has no child. Older Synapse versions ignore the key and can record the evaluation again. Tasker reuses existing children even after completion. Untracked polls have no stable parent ID and send a nil key.
 
+For tracked, enrolled relationships, the child inherits the tenant stored on
+the parent. The completion must carry the same tenant. An omitted tenant agrees
+only with an unscoped parent. Tasker checks again before creating the child
+and before publishing delayed work. A conflicting replay cannot wake a pending
+child. Untracked polls and ordinary static relationships retain their existing
+routing behavior.
+
 ### Opt-in GAIA workflow review
 
 Install Tasker 0.4.2 or later and Synapse 0.4.43 or later on all workers

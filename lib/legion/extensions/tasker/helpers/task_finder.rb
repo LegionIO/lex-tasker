@@ -158,15 +158,26 @@ module Legion
             false
           end
 
-          def tasker_review_current?(task:, options:)
+          def tasker_synapse_current?(task:, dispatch:)
+            options = dispatch.fetch(:options)
+            review = dispatch[:relationship_type] == 'synapse_review'
+            return true unless review || (task[:parent_id] && options[:synapse_signal_id])
             return false unless options[:parent_id] == task[:parent_id] && options[:tenant_id] == task[:tenant_id]
-            return false unless options[:relationship_id] == task[:relationship_id] && options[:args] == { status: 'ready' }
+            return false unless options[:relationship_id] == task[:relationship_id]
+
+            parent = Legion::Data::Model::Task[task[:parent_id]]
+            return false unless parent && parent[:tenant_id] == task[:tenant_id]
+
+            !review || tasker_review_current?(parent: parent.values, task: task, options: options)
+          end
+
+          def tasker_review_current?(parent:, task:, options:)
+            return false unless options[:args] == { status: 'ready' }
             return false unless options[:results] == options[:args] && !options.key?(:function_args)
             return false unless options[:synapse_signal_id].is_a?(Integer) && options[:synapse_signal_id].positive?
 
             source = options[:trigger_function_id]
-            parent = Legion::Data::Model::Task[task[:parent_id]]
-            return false unless parent && tasker_review_parent?(parent: parent.values, trigger_id: source, tenant_id: task[:tenant_id])
+            return false unless tasker_review_parent?(parent: parent, trigger_id: source, tenant_id: task[:tenant_id])
 
             Legion::Data::Model::Relationship.where(id: task[:relationship_id], trigger_id: source, action_id: task[:function_id],
                                                     relationship_type: 'synapse_review', allow_new_chains: true, status: 'active', active: true).any?
@@ -175,9 +186,9 @@ module Legion
           def tasker_deliver(task:, dispatch:)
             model = Legion::Data::Model::Task
             delayed = task_status(name: :delayed)
-            if dispatch[:relationship_type] == 'synapse_review' && !tasker_review_current?(task: task, options: dispatch.fetch(:options))
+            unless tasker_synapse_current?(task: task, dispatch: dispatch)
               model.where(id: task[:id], status: delayed).update(status: task_status(name: :blocked))
-              log.warn("Tasker blocked stale review task_id=#{task[:id]} relationship_id=#{task[:relationship_id]}")
+              log.warn("Tasker blocked stale Synapse delivery task_id=#{task[:id]} relationship_id=#{task[:relationship_id]}")
               return false
             end
             target = Legion::Data::Model::Function.where(id: task[:function_id], active: true, remote_invocable: true).first
@@ -192,7 +203,9 @@ module Legion
             stage = { dynamic: :queued, subtask: :conditioner_queued, transform: :transformer_queued }.fetch(type)
             queued = task_status(name: stage)
             # A timer and a redelivered completion can both see the same pending task.
-            return false if model.where(id: task[:id], status: delayed, cancelled_at: nil).update(status: queued).zero?
+            selection = { id: task[:id], status: delayed, cancelled_at: nil }
+            selection.merge!(task.slice(:parent_id, :relationship_id, :tenant_id)) if dispatch[:options][:synapse_signal_id] && task[:parent_id]
+            return false if model.where(selection).update(status: queued).zero?
 
             begin
               tasker_publish(type: type, options: dispatch.fetch(:options))

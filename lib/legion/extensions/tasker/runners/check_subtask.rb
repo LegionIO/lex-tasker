@@ -98,17 +98,16 @@ module Legion
 
           def tasker_create_child(relationship:, parent:, trigger:, result:, index:, depth:, context:)
             key = "task:#{parent[:id]}:relationship:#{relationship[:relationship_id]}:child:#{index}" if parent[:id]
+            mismatch = parent[:id] && parent[:tenant_id] != context[:tenant_id]
             existing = tasker_existing_child(key: key) if key
-            return tasker_deliver_child(task: existing, created: false) if existing
+            return tasker_reuse_child(task: existing, mismatch: mismatch) if existing
 
             delay = tasker_delay_seconds(delay: relationship[:delay])
             input = tasker_relationship_input(relationship: relationship, parent: parent, result: result, context: context)
-            evaluation = tasker_evaluate_synapse(relationship: relationship, evaluation_key: key, **input)
-            return if input[:review_task] && !tasker_review_admitted?(evaluation: evaluation)
+            evaluation = tasker_evaluate_synapse(relationship: relationship, evaluation_key: key, input: input, mismatch: mismatch)
+            return unless evaluation
 
             if evaluation[:wrapped]
-              return unless evaluation[:allowed]
-
               result = evaluation.fetch(:result)
               raise ArgumentError, 'synapse output must be a Hash for task dispatch' unless result.is_a?(Hash)
 
@@ -128,7 +127,7 @@ module Legion
               status: task_status(name: :delayed), task_delay: delay.ceil,
               payload: json_dump(dispatch), function_args: json_dump(envelope[:args])
             }
-            values[:tenant_id] = parent[:tenant_id] if input[:review_task]
+            values[:tenant_id] = parent[:tenant_id] if evaluation[:wrapped] && parent[:id]
             child = tasker_store_child(key: key, values: values, envelope: envelope, context: context, review_task: input[:review_task])
             tasker_deliver_child(**child) if child
           end
@@ -166,13 +165,21 @@ module Legion
               evaluation[:result] == { status: 'ready' }
           end
 
-          def tasker_evaluate_synapse(relationship:, payload:, evaluation_key:, original_args:, **)
+          def tasker_evaluate_synapse(relationship:, evaluation_key:, input:, mismatch:)
             # Synapse is an optional extension. Unwrapped relationships use the ordinary stages.
-            return { wrapped: false } unless defined?(Legion::Extensions::Synapse::Integration)
+            return (input[:review_task] ? nil : { wrapped: false }) unless defined?(Legion::Extensions::Synapse::Integration)
+            return if mismatch && input[:review_task]
 
-            Legion::Extensions::Synapse::Integration.evaluate_relationship(
-              relationship_id: relationship[:relationship_id], payload: payload, evaluation_key: evaluation_key, original_args: original_args, **
+            # Synapse owns enrollment. It can decline a scoped delivery before
+            # creating a signal, while unwrapped relationships keep their inputs.
+            fields = mismatch ? { scope_mismatch: true, payload: {}, original_args: {} } : input
+            evaluation = Legion::Extensions::Synapse::Integration.evaluate_relationship(
+              relationship_id: relationship[:relationship_id], evaluation_key: evaluation_key, **fields
             )
+            return if evaluation[:wrapped] && (mismatch || !evaluation[:allowed])
+            return if input[:review_task] && !tasker_review_admitted?(evaluation: evaluation)
+
+            evaluation
           end
 
           def tasker_child_envelope(relationship:, parent:, trigger:, result:, depth:, context:)
@@ -215,6 +222,7 @@ module Legion
                 parent = model.where(id: values[:parent_id]).for_update.first
                 raise ArgumentError, 'subtask parent does not exist' unless parent
                 next if tasker_parent_stop(task: parent.values)
+                next if values.key?(:tenant_id) && parent[:tenant_id] != values[:tenant_id]
                 next if review_task && !tasker_review_parent?(parent: parent.values, trigger_id: envelope[:trigger_function_id],
                                                               tenant_id: review_task[:tenant_id])
                 next unless tasker_parent_ready?(parent: parent.values, trigger_id: envelope[:trigger_function_id], context: context)
@@ -229,6 +237,14 @@ module Legion
               tasker_attach_synapse(options: envelope, task_id: task.id) if delayed_signal
               { created: true, task: task.values }
             end
+          end
+
+          def tasker_reuse_child(task:, mismatch:)
+            if mismatch
+              saved = tasker_stored_payload(task: task)
+              return if saved.is_a?(Hash) && saved[:options].is_a?(Hash) && saved[:options][:synapse_signal_id]
+            end
+            tasker_deliver_child(task: task, created: false)
           end
 
           def tasker_deliver_child(task:, created:)

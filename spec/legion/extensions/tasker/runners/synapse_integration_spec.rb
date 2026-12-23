@@ -10,10 +10,12 @@ RSpec.describe 'Optional synapse relationship integration' do
   let(:runner) { Legion::Extensions::Tasker::Runners::CheckSubtask }
   let(:delayed) { Legion::Extensions::Tasker::Runners::FetchDelayed }
   let(:fixture) { seed_relationship(conditions: '{"all":[]}', transformation: '{"old":true}', engine: 'erb') }
+  let(:source) { Legion::Data::Model::Task[fixture[:parent][:id]] }
   let(:options) { completion_options(fixture: fixture) }
   let(:evaluation_key) { "task:#{fixture[:parent][:id]}:relationship:#{fixture[:relationship].id}:child:0" }
 
   before do
+    source.update(tenant_id: 'tenant')
     stub_const('Legion::Extensions::Synapse::Integration', integration)
     allow(integration).to receive(:attach_task).and_return(success: true)
     allow(integration).to receive(:evaluate_relationship).and_return(wrapped: true, allowed: true, result: { mapped: 7 }, signal_id: 123)
@@ -27,6 +29,7 @@ RSpec.describe 'Optional synapse relationship integration' do
     expect(integration).to receive(:attach_task).with(signal_id: 123, task_id: kind_of(Integer), runner_class: 'Example::Target',
                                                       function: 'consume').ordered do |task_id:, **|
       child = Legion::Data::Model::Task[task_id]
+      expect(child.tenant_id).to eq(source.tenant_id)
       expect(Legion::JSON.load(child[:payload])[:options]).to include(args: { mapped: 7 }, results: { mapped: 7 }, synapse_signal_id: 123)
       expect(receiver).to be_empty
     end
@@ -34,6 +37,64 @@ RSpec.describe 'Optional synapse relationship integration' do
     message = Timeout.timeout(5) { receiver.pop }
     expect(message).to include(task_id: result[:task_ids].first, args: { mapped: 7 }, results: { mapped: 7 })
     expect(message.keys).not_to include(:conditions, :transformation, :engine, :synapse_signal_id, :evaluation_key)
+  end
+
+  it 'accepts a tracked, unscoped parent with an unscoped delivery' do
+    source.update(tenant_id: nil)
+    receiver = bind_task_receiver(exchange: 'example', tenant_id: nil)
+    child = Legion::Data::Model::Task[runner.check_subtasks(**options.except(:tenant_id))[:task_ids].first]
+    expect(child.tenant_id).to be_nil
+    expect(receiver.pop(timeout: 2)).to include(task_id: child.id)
+  end
+
+  it 'withholds inputs when the reported scope is missing, changed or absent on the parent' do
+    receiver = bind_task_receiver(exchange: 'example')
+    expect(runner.check_subtasks(**options.except(:tenant_id))).to include(created: 0)
+    expect(runner.check_subtasks(**options, tenant_id: 'another')).to include(created: 0)
+    source.update(tenant_id: nil)
+    expect(runner.check_subtasks(**options)).to include(created: 0)
+    expect(integration).to have_received(:evaluate_relationship).with(
+      hash_including(scope_mismatch: true, payload: {}, original_args: {})
+    ).exactly(3).times
+    expect(integration).not_to have_received(:attach_task)
+    expect(Legion::Data::Model::Task.where(parent_id: source.id)).to be_empty
+    expect(receiver).to be_empty
+  end
+
+  it 'rechecks the parent scope after evaluation and before inserting a child' do
+    receiver = bind_task_receiver(exchange: 'example')
+    allow(integration).to receive(:evaluate_relationship) do
+      source.update(tenant_id: nil)
+      { wrapped: true, allowed: true, result: { mapped: 7 }, signal_id: 123 }
+    end
+    expect(runner.check_subtasks(**options)).to include(created: 0)
+    expect(integration).not_to have_received(:attach_task)
+    expect(Legion::Data::Model::Task.where(parent_id: source.id)).to be_empty
+    expect(receiver).to be_empty
+  end
+
+  it 'keeps a pending child untouched when a replay reports a different tenant' do
+    expect { runner.check_subtasks(**options) }.to raise_error(Legion::Transport::PublishRejected)
+    child = Legion::Data::Model::Task.first(parent_id: source.id)
+    receiver = bind_task_receiver(exchange: 'example')
+    expect(runner.check_subtasks(**options, tenant_id: 'another')).to include(created: 0, subtasks: 0)
+    expect(child.refresh.status).to eq('task.delayed')
+    expect(receiver).to be_empty
+    expect(delayed.fetch(now: child.created + 1)).to include(dispatched: 1)
+    expect(receiver.pop(timeout: 2)).to include(task_id: child.id, tenant_id: 'tenant')
+  end
+
+  %i[parent child].each do |changed|
+    it "blocks a retry when the #{changed} tenant changed after creation" do
+      fixture[:relationship].update(delay: 10)
+      child = Legion::Data::Model::Task[runner.check_subtasks(**options)[:task_ids].first]
+      expect(child.tenant_id).to eq('tenant')
+      (changed == :parent ? source : child).update(tenant_id: nil)
+      receiver = bind_task_receiver(exchange: 'example')
+      expect(delayed.fetch(now: child.created + 11)).to include(dispatched: 0)
+      expect(child.refresh.status).to eq('task.blocked')
+      expect(receiver).to be_empty
+    end
   end
 
   it 'does not create a child for a rejected evaluation' do
@@ -165,6 +226,7 @@ RSpec.describe 'Optional synapse relationship integration' do
 
   it 'keeps the ordinary conditions and transformation for an unwrapped relationship' do
     receiver = bind_task_receiver(exchange: 'task')
+    source.update(tenant_id: nil)
     allow(integration).to receive(:evaluate_relationship).and_return(wrapped: false)
     expect(runner.check_subtasks(**options)).to include(created: 1)
     expect(Timeout.timeout(5) { receiver.pop }).to include(conditions: '{"all":[]}', transformation: '{"old":true}')
