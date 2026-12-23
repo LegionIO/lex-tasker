@@ -145,9 +145,41 @@ module Legion
             [task_status(name: :expired), 'expired', 'timeout', 'timed_out']
           end
 
+          # Planned, drafted and ready are all successful executions. Only
+          # the ready stage carries this receipt on the committed parent.
+          def tasker_review_parent?(parent:, trigger_id:, tenant_id:)
+            return false unless parent[:id] && parent[:function_id] == trigger_id && parent[:tenant_id] == tenant_id
+            return false unless parent[:status] == task_status(name: :completed) && !parent[:cancelled_at]
+            return false unless parent[:results].is_a?(String) && !parent[:results].empty?
+
+            json_load(parent[:results]) == { success: true, status: 'ready' }
+          rescue Legion::JSON::ParseError => e
+            handle_exception(e, level: :warn, operation: :tasker_review_parent, task_id: parent[:id])
+            false
+          end
+
+          def tasker_review_current?(task:, options:)
+            return false unless options[:parent_id] == task[:parent_id] && options[:tenant_id] == task[:tenant_id]
+            return false unless options[:relationship_id] == task[:relationship_id] && options[:args] == { status: 'ready' }
+            return false unless options[:results] == options[:args] && !options.key?(:function_args)
+            return false unless options[:synapse_signal_id].is_a?(Integer) && options[:synapse_signal_id].positive?
+
+            source = options[:trigger_function_id]
+            parent = Legion::Data::Model::Task[task[:parent_id]]
+            return false unless parent && tasker_review_parent?(parent: parent.values, trigger_id: source, tenant_id: task[:tenant_id])
+
+            Legion::Data::Model::Relationship.where(id: task[:relationship_id], trigger_id: source, action_id: task[:function_id],
+                                                    relationship_type: 'synapse_review', allow_new_chains: true, status: 'active', active: true).any?
+          end
+
           def tasker_deliver(task:, dispatch:)
             model = Legion::Data::Model::Task
             delayed = task_status(name: :delayed)
+            if dispatch[:relationship_type] == 'synapse_review' && !tasker_review_current?(task: task, options: dispatch.fetch(:options))
+              model.where(id: task[:id], status: delayed).update(status: task_status(name: :blocked))
+              log.warn("Tasker blocked stale review task_id=#{task[:id]} relationship_id=#{task[:relationship_id]}")
+              return false
+            end
             target = Legion::Data::Model::Function.where(id: task[:function_id], active: true, remote_invocable: true).first
             unless target && target.runner[:active] && target.runner.extension[:active]
               model.where(id: task[:id], status: delayed).update(status: task_status(name: :blocked))

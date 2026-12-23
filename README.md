@@ -8,7 +8,7 @@ Task persistence and routing for [LegionIO](https://github.com/LegionIO/LegionIO
 gem install lex-tasker
 ```
 
-Version 0.4.1 requires `legion-settings >= 1.4.5`, `legion-data >= 1.11.0`, and released `legion-transport >= 1.4.32`. Actor mode requires Core to propagate persistence errors. Run Data migrations before starting Tasker. The framework discovers the extension's runners, queues, and actors automatically. The standalone lookup client does not require Core.
+Version 0.4.2 requires `legion-settings >= 1.4.5`, `legion-data >= 1.11.0`, and released `legion-transport >= 1.4.32`. Actor mode requires Core to propagate persistence errors. Run Data migrations before starting Tasker. The framework discovers the extension's runners, queues, and actors automatically. The standalone lookup client does not require Core.
 
 `LEGION_MODE=lite` uses in-process transport; Tasker still requires a real database. Lite mode is useful for integration tests but does not make the in-process broker durable.
 
@@ -55,6 +55,34 @@ When Synapse returns a signal ID, Tasker stores it on the child. For a delayed c
 Tasker verifies the attachment before each delivery attempt. A missing integration blocks publication of a correlated child until the integration is available. The business function receives no internal signal ID. Synapse consumes the destination's completion or failure event.
 
 Tasker passes the original runner arguments separately from the individual result. For a tracked parent it also passes an `evaluation_key` built from the parent task, relationship and result index. This lets Synapse recognize a repeated evaluation even when the first result was rejected and has no child. Older Synapse versions ignore the key and can record the evaluation again. Tasker reuses existing children even after completion. Untracked polls have no stable parent ID and send a nil key.
+
+### Opt-in GAIA workflow review
+
+Install Tasker 0.4.2 or later and Synapse 0.4.43 or later on all workers
+that process this relationship. The host and Executive must support saving
+the declared `success` and `status` outputs of `Goals#advance`.
+Use the host’s `legionio workflow gaia-review --status` and
+`legionio workflow gaia-review --enable --dry-run` commands to inspect the
+registered endpoints. An explicit `--enable` enrolls `gaia.workflow.review`.
+The host’s `--disable` stops new reviews. Existing relationships are independent.
+
+Tick already submits Executive’s local `Goals#advance` through the job engine.
+This workflow needs no new scheduler or polling actor. Only an active
+`synapse_review` relationship can use this path. Tasker requires a tracked,
+completed parent, a matching tenant and a single successful `ready` result.
+The parent must also have the exact stored receipt `{ success: true, status: 'ready' }`.
+Earlier stages, missing receipts and untracked polls do not consume a review
+or a fanout slot.
+
+Synapse validates the enrolled relationship and returns a correlated signal.
+Tasker sends `{ status: 'ready' }` to `GaiaReport#review_workflow` with the
+task lineage. Original arguments, prompts, drafts and other result fields
+stay out of the review. An unavailable or unwrapped Synapse cannot fall back
+to ordinary dispatch for this type. A rejected publication retains the child
+for Tasker’s normal delayed worker. Before retrying, Tasker checks the parent
+receipt, tenant and active relationship again. A stale review becomes
+`task.blocked`. A confirmed child supplies a report, and an empty history
+yields no measurements.
 
 ## Runner and actor reference
 

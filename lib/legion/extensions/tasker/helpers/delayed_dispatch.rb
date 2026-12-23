@@ -21,7 +21,7 @@ module Legion
           def tasker_dispatch_from_task(task:, payload: tasker_stored_payload(task: task))
             if payload.is_a?(Hash) && payload[:options].is_a?(Hash)
               # 0.4.0 envelopes can also carry an event key. Only the message goes to Transport.
-              return { message_type: payload.fetch(:message_type), options: payload[:options].merge(task_id: task[:id]) }
+              return payload.slice(:relationship_type).merge(message_type: payload.fetch(:message_type), options: payload[:options].merge(task_id: task[:id]))
             end
 
             envelope = if task[:relationship_id] || (payload.is_a?(Hash) && payload.key?(:runner_routing_key))
