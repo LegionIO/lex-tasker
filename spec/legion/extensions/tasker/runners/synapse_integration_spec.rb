@@ -291,7 +291,7 @@ RSpec.describe 'Optional synapse relationship integration' do
     expect(Legion::Data::Model::Task.where(parent_id: fixture[:parent][:id])).to be_empty
   end
 
-  it 'persists delayed correlation even if the plugin must be reloaded before publication' do
+  it 'keeps missing-plugin work pending while delivering an unrelated CLI task once' do
     receiver = bind_task_receiver(exchange: 'example')
     fixture[:relationship].update(delay: 10)
     child = Legion::Data::Model::Task[runner.check_subtasks(**options)[:task_ids].first]
@@ -299,8 +299,12 @@ RSpec.describe 'Optional synapse relationship integration' do
     expect(runner.check_subtasks(**options)).to include(created: 0, task_ids: [child.id])
     expect(integration).to have_received(:attach_task).with(signal_id: 123, task_id: child.id, runner_class: 'Example::Target', function: 'consume').once
     expect(receiver).to be_empty
+    cli = Legion::Data::Model::Task.create(function_id: fixture[:action].id, status: 'task.delayed', task_delay: 0,
+                                           function_args: Legion::JSON.dump({ job: 'cli' }))
     hide_const('Legion::Extensions::Synapse::Integration')
-    expect { delayed.fetch(now: child[:created] + 10) }.to raise_error(/integration unavailable/)
+    2.times { expect { delayed.fetch(now: child[:created] + 10) }.to raise_error(RuntimeError, /integration unavailable/) }
+    expect(cli.refresh.status).to eq('task.queued')
+    expect(receiver.pop(timeout: 2)).to include(task_id: cli.id, args: { job: 'cli' })
     expect(receiver).to be_empty
     expect(child.refresh[:status]).to eq('task.delayed')
 
@@ -309,6 +313,7 @@ RSpec.describe 'Optional synapse relationship integration' do
     expect(integration).to have_received(:evaluate_relationship).once
     expect(integration).to have_received(:attach_task).with(signal_id: 123, task_id: child.id, runner_class: 'Example::Target', function: 'consume').twice
     expect(Timeout.timeout(5) { receiver.pop }).to include(args: { mapped: 7 }, task_id: child.id)
+    expect(receiver).to be_empty
   end
 
   it 'reports a failed attachment and preserves the same child for retry' do

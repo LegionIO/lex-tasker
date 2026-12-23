@@ -14,6 +14,8 @@ module Legion
     module Tasker
       module Helpers
         module TaskFinder
+          class SynapseUnavailable < RuntimeError; end
+
           include Legion::Extensions::Tasker::Helpers::DelayedDispatch
           include Legion::Logging::Helper
           include Legion::Transport::Task::Protocol::Helper
@@ -192,7 +194,7 @@ module Legion
             # Synapse owns the format. Retain pending work when a worker has
             # not loaded the optional extension that interprets the boundary.
             unless defined?(Legion::Extensions::Synapse::Helpers::RelationshipWrapper.review_cutoff)
-              raise 'Synapse review activation check unavailable' if pending
+              raise SynapseUnavailable, 'Synapse review activation check unavailable' if pending
 
               return false
             end
@@ -246,7 +248,7 @@ module Legion
           def tasker_attach_synapse(options:, task_id:)
             signal_id = options[:synapse_signal_id]
             return unless signal_id
-            raise 'synapse integration unavailable for correlated dispatch' unless defined?(Legion::Extensions::Synapse::Integration)
+            raise SynapseUnavailable, 'synapse integration unavailable for correlated dispatch' unless defined?(Legion::Extensions::Synapse::Integration)
 
             Legion::Extensions::Synapse::Integration.attach_task(
               signal_id: signal_id, task_id: task_id, runner_class: options.fetch(:runner_class), function: options.fetch(:function)

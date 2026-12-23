@@ -16,7 +16,7 @@ module Legion
           def fetch(now: Time.now, **)
             counts = { success: true, dispatched: 0, cancelled: 0, expired: 0 }
             limit = settings.fetch(:delayed_batch_size)
-            unroutable = nil
+            handoff_error = nil
             pending = tasker_pending(now: now)
             pending.order(Sequel[:tasks][:created], Sequel[:tasks][:id]).each do |row|
               break if counts.values_at(:dispatched, :cancelled, :expired).sum >= limit
@@ -32,14 +32,14 @@ module Legion
 
               dispatch = tasker_dispatch_from_task(task: task, payload: payload)
               counts[:dispatched] += 1 if tasker_deliver(task: task, dispatch: dispatch)
-            rescue Legion::Transport::PublishRejected => e
-              raise unless e.result[:status] == :unroutable
+            rescue Legion::Transport::PublishRejected, Legion::Extensions::Tasker::Helpers::TaskFinder::SynapseUnavailable => e
+              raise if e.is_a?(Legion::Transport::PublishRejected) && e.result[:status] != :unroutable
 
-              # One missing binding must not prevent delivery to the other queues.
+              # Let other queues progress before reporting a missing binding or plugin.
               handle_exception(e, level: :warn, handled: false, operation: :dispatch_delayed, task_id: task[:id])
-              unroutable ||= e
+              handoff_error ||= e
             end
-            raise unroutable if unroutable
+            raise handoff_error if handoff_error
 
             counts
           end

@@ -103,15 +103,27 @@ RSpec.describe Legion::Extensions::Tasker::Runners::CheckSubtask, 'technical rev
       expect(receiver).to be_empty
     end
 
-    it 'keeps a pending review retryable if the optional activation checker has not loaded' do
+    it 'allows unrelated CLI work while a pending review waits for its activation checker' do
       @tasker_queues.first.unbind('example', routing_key: '#')
       expect { described_class.check_subtasks(**options) }.to raise_error(Legion::Transport::PublishRejected)
       child = Legion::Data::Model::Task.first(parent_id: parent.id)
-      relationship.update(options: boundary)
+      previous = Legion::JSON.dump({ after_task_id: 0 })
+      relationship.update(options: previous)
+      allow(wrapper).to receive(:review_cutoff).with(options: previous).and_return(0)
+      cli = Legion::Data::Model::Task.create(function_id: fixture[:action].id, status: 'task.delayed', task_delay: 0,
+                                             function_args: Legion::JSON.dump({ job: 'cli' }))
       hide_const('Legion::Extensions::Synapse::Helpers::RelationshipWrapper')
       @tasker_queues.first.bind('example', routing_key: '#')
-      expect { Legion::Extensions::Tasker::Runners::FetchDelayed.fetch(now: child.created + 1) }.to raise_error(RuntimeError, /activation check unavailable/)
+      worker = Legion::Extensions::Tasker::Runners::FetchDelayed
+      2.times { expect { worker.fetch(now: child.created + 1) }.to raise_error(RuntimeError, /activation check unavailable/) }
       expect(child.refresh.status).to eq('task.delayed')
+      expect(cli.refresh.status).to eq('task.queued')
+      expect(receiver.pop(timeout: 2)).to include(task_id: cli.id, args: { job: 'cli' })
+      expect(receiver).to be_empty
+      stub_const('Legion::Extensions::Synapse::Helpers::RelationshipWrapper', wrapper)
+      expect(worker.fetch(now: child.created + 2)).to include(dispatched: 1)
+      expect(worker.fetch(now: child.created + 3)).to include(dispatched: 0)
+      expect(receiver.pop(timeout: 2)).to include(task_id: child.id, args: { status: 'ready' })
       expect(receiver).to be_empty
     end
   end

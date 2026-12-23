@@ -32,6 +32,11 @@ The database and broker operate independently. A crash between the status update
 
 The periodic wakeup and delayed fetch share a database query for eligible tasks. Future children wait without loading their payloads into Ruby. A cancellation or an expired parent can end the wait early. The worker checks the stored delay and deadlines again before delivery.
 
+If a binding or required Synapse component is missing on a worker, the delayed
+child keeps its identity and remains pending. Tasker continues dispatching
+other eligible work in the batch, then raises the first delivery error.
+Restoring the binding or component lets a later poll retry the same child.
+
 Tasker checks for cancellation and unsuccessful terminal states before evaluating a relationship and again when inserting the child. A cancellation timestamp settles a pending task as `task.cancelled`. Later deliveries cannot replace a finalized task's arguments, payload or results, even if the update omits its status.
 
 ### Workers without database access
