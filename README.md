@@ -73,6 +73,12 @@ Use the host’s `legionio workflow gaia-review --status` and
 registered endpoints. An explicit `--enable` enrolls `gaia.workflow.review`.
 The host’s `--disable` stops new reviews. Existing relationships are independent.
 
+The host records the latest Executive task ID as `after_task_id` on initial
+activation and reactivation. Tasker requires a newer parent at selection,
+child creation and delivery. A delayed completion from a disabled interval
+therefore cannot start a new review. Legacy review links with no activation
+metadata remain readable. Completed reviews retain their history.
+
 Tick already submits Executive’s local `Goals#advance` through the job engine.
 This workflow needs no new scheduler or polling actor. Only an active
 `synapse_review` relationship can use this path. Tasker requires a tracked,

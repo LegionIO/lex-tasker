@@ -148,6 +148,7 @@ module Legion
             return false unless relationship[:allow_new_chains] && relationship[:status] == 'active'
             return false unless context[:required_parent_status] == task_status(name: :completed) && !context[:gaia_private]
             return false unless tasker_review_parent?(parent: parent, trigger_id: relationship[:trigger_id], tenant_id: context[:tenant_id])
+            return false unless tasker_review_after_activation?(parent_id: parent[:id], options: relationship[:options])
 
             receipt = context.fetch(:result) { context[:results] }
             receipt.is_a?(Hash) && receipt[:success] == true && receipt[:status].to_s == 'ready' && !receipt[:error] && !receipt[:gaia_private]
@@ -223,8 +224,7 @@ module Legion
                 raise ArgumentError, 'subtask parent does not exist' unless parent
                 next if tasker_parent_stop(task: parent.values)
                 next if values.key?(:tenant_id) && parent[:tenant_id] != values[:tenant_id]
-                next if review_task && !tasker_review_parent?(parent: parent.values, trigger_id: envelope[:trigger_function_id],
-                                                              tenant_id: review_task[:tenant_id])
+                next if review_task && !tasker_review_current?(parent: parent.values, task: values, options: envelope)
                 next unless tasker_parent_ready?(parent: parent.values, trigger_id: envelope[:trigger_function_id], context: context)
 
                 existing = tasker_existing_child(key: key)

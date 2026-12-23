@@ -7,6 +7,7 @@
 - Send only the ready status as review input. Keep prompts, source arguments and unrelated result fields out of review messages and stored child payloads. Existing relationship types retain their input and routing contracts.
 
 ### Fixed
+- Check the review relationship’s activation boundary before evaluation, insertion and delayed delivery. A later enable cannot admit work that started while the link was disabled.
 - Persist the parent tenant on tracked Synapse children so confirmed deliveries appear in the correct workflow history. Reject conflicting completion scopes and block retries after a stored scope changes.
 
 ## [0.4.1] - 2026-12-23

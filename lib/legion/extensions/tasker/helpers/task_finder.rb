@@ -175,12 +175,30 @@ module Legion
             return false unless options[:args] == { status: 'ready' }
             return false unless options[:results] == options[:args] && !options.key?(:function_args)
             return false unless options[:synapse_signal_id].is_a?(Integer) && options[:synapse_signal_id].positive?
+            return false unless tasker_review_parent?(parent: parent, trigger_id: options[:trigger_function_id], tenant_id: task[:tenant_id])
 
-            source = options[:trigger_function_id]
-            return false unless tasker_review_parent?(parent: parent, trigger_id: source, tenant_id: task[:tenant_id])
+            tasker_review_active?(task: task, trigger_id: options[:trigger_function_id])
+          end
 
-            Legion::Data::Model::Relationship.where(id: task[:relationship_id], trigger_id: source, action_id: task[:function_id],
-                                                    relationship_type: 'synapse_review', allow_new_chains: true, status: 'active', active: true).any?
+          def tasker_review_active?(task:, trigger_id:)
+            row = Legion::Data::Model::Relationship.first(id: task[:relationship_id], trigger_id: trigger_id, action_id: task[:function_id],
+                                                          relationship_type: 'synapse_review', allow_new_chains: true, status: 'active', active: true)
+            row && tasker_review_after_activation?(parent_id: task[:parent_id], options: row[:options], pending: true)
+          end
+
+          def tasker_review_after_activation?(parent_id:, options:, pending: false)
+            return true if options.nil?
+
+            # Synapse owns the format. Retain pending work when a worker has
+            # not loaded the optional extension that interprets the boundary.
+            unless defined?(Legion::Extensions::Synapse::Helpers::RelationshipWrapper.review_cutoff)
+              raise 'Synapse review activation check unavailable' if pending
+
+              return false
+            end
+
+            cutoff = Legion::Extensions::Synapse::Helpers::RelationshipWrapper.review_cutoff(options: options)
+            cutoff && parent_id > cutoff
           end
 
           def tasker_deliver(task:, dispatch:)

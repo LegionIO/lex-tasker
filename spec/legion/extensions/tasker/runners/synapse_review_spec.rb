@@ -55,6 +55,67 @@ RSpec.describe Legion::Extensions::Tasker::Runners::CheckSubtask, 'technical rev
     expect(receiver).to be_empty
   end
 
+  context 'with a review activation boundary' do
+    let(:wrapper) { double('RelationshipWrapper') }
+    let(:boundary) { Legion::JSON.dump({ after_task_id: parent.id }) }
+
+    before do
+      stub_const('Legion::Extensions::Synapse::Helpers::RelationshipWrapper', wrapper)
+      allow(wrapper).to receive(:review_cutoff).with(options: boundary).and_return(parent.id)
+    end
+
+    it 'refuses a delayed completion at or before reactivation and accepts the next tracked job' do
+      relationship.update(options: boundary)
+      expect(described_class.check_subtasks(**options)).to include(created: 0, subtasks: 0)
+      expect(integration).not_to have_received(:evaluate_relationship)
+      current = Legion::Data::Model::Task.create(function_id: parent.function_id, tenant_id: parent.tenant_id, status: parent.status, results: parent.results)
+      expect(described_class.check_subtasks(**options, task_id: current.id)).to include(created: 1)
+      expect(receiver.pop(timeout: 2)).to include(parent_id: current.id)
+      expect(receiver).to be_empty
+    end
+
+    it 'ignores malformed activation metadata without treating it as legacy' do
+      relationship.update(options: 'bad')
+      allow(wrapper).to receive(:review_cutoff).with(options: 'bad').and_return(nil)
+      expect(described_class.check_subtasks(**options)).to include(created: 0)
+      expect(integration).not_to have_received(:evaluate_relationship)
+      expect(receiver).to be_empty
+    end
+
+    it 'rechecks reactivation between evaluation and child creation' do
+      allow(integration).to receive(:evaluate_relationship) do
+        relationship.update(options: boundary)
+        { wrapped: true, allowed: true, signal_id: 42, result: { status: 'ready' } }
+      end
+      expect(described_class.check_subtasks(**options)).to include(created: 0)
+      expect(Legion::Data::Model::Task.where(parent_id: parent.id)).to be_empty
+      expect(receiver).to be_empty
+    end
+
+    it 'blocks a pending publication from an earlier activation interval' do
+      @tasker_queues.first.unbind('example', routing_key: '#')
+      expect { described_class.check_subtasks(**options) }.to raise_error(Legion::Transport::PublishRejected)
+      child = Legion::Data::Model::Task.first(parent_id: parent.id)
+      relationship.update(options: boundary)
+      @tasker_queues.first.bind('example', routing_key: '#')
+      expect(Legion::Extensions::Tasker::Runners::FetchDelayed.fetch(now: child.created + 1)).to include(dispatched: 0)
+      expect(child.refresh.status).to eq('task.blocked')
+      expect(receiver).to be_empty
+    end
+
+    it 'keeps a pending review retryable if the optional activation checker has not loaded' do
+      @tasker_queues.first.unbind('example', routing_key: '#')
+      expect { described_class.check_subtasks(**options) }.to raise_error(Legion::Transport::PublishRejected)
+      child = Legion::Data::Model::Task.first(parent_id: parent.id)
+      relationship.update(options: boundary)
+      hide_const('Legion::Extensions::Synapse::Helpers::RelationshipWrapper')
+      @tasker_queues.first.bind('example', routing_key: '#')
+      expect { Legion::Extensions::Tasker::Runners::FetchDelayed.fetch(now: child.created + 1) }.to raise_error(RuntimeError, /activation check unavailable/)
+      expect(child.refresh.status).to eq('task.delayed')
+      expect(receiver).to be_empty
+    end
+  end
+
   it 'does not evaluate untracked, stale, private, unsuccessful or intermediate work' do
     denied = [
       options.except(:required_parent_status),
