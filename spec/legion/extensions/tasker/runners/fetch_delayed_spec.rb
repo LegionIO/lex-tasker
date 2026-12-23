@@ -124,6 +124,37 @@ RSpec.describe Legion::Extensions::Tasker::Runners::FetchDelayed do
     expect(Legion::Data::Model::Task[waiting][:status]).to eq('task.delayed')
   end
 
+  it 'loads only due envelopes and reads parent status without one query per future child' do
+    fixture = seed_relationship(delay: 3600)
+    future = completion_options(fixture: fixture, results: Array.new(24) { |index| { index: index } })
+    creator.check_subtasks(**future)
+    fixture[:relationship].update(delay: 1)
+    parent = Legion::Data::Model::Task.create(status: 'task.completed')
+    due = creator.check_subtasks(**completion_options(fixture: fixture, task_id: parent.id))[:task_ids].first
+
+    expect(Legion::Data::Model::Task).not_to receive(:[])
+    expect(runner).to receive(:tasker_stored_payload).once.and_call_original
+    expect(runner.fetch(now: Time.now + 2)).to include(dispatched: 1)
+    expect(Timeout.timeout(5) { @received.pop }).to include(task_id: due)
+    expect(Legion::Data::Model::Task.where(status: 'task.delayed').count).to eq(24)
+  end
+
+  it 'wakes for cancellations and expired parents even before a child is due' do
+    fixture = seed_relationship(delay: 3600)
+    child = Legion::Data::Model::Task[creator.check_subtasks(**completion_options(fixture: fixture))[:task_ids].first]
+    other = Legion::Data::Model::Task.create(status: 'task.completed')
+    another = Legion::Data::Model::Task[creator.check_subtasks(**completion_options(fixture: fixture, task_id: other.id))[:task_ids].first]
+    child.update(cancelled_at: Time.now)
+    other.update(status: 'timed_out')
+    bind_task_receiver(exchange: 'task', tenant_id: nil)
+    expect(runner.push).to include(requested: true)
+    expect(runner.fetch).to include(dispatched: 0, expired: 1, cancelled: 1)
+    expect(child.refresh[:status]).to eq('task.cancelled')
+    expect(another.refresh[:status]).to eq('task.expired')
+    expect(@received).to be_empty
+    expect(runner.push).to include(requested: false)
+  end
+
   it 'does not overwrite a destination completed before publication returns' do
     fixture = seed_relationship(delay: 1)
     child_id = creator.check_subtasks(**completion_options(fixture: fixture))[:task_ids].first

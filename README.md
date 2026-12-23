@@ -30,6 +30,8 @@ Before rolling back, stop workers and back up the database. A rollback can resto
 
 The database and broker operate independently. A crash between the status update and broker acceptance can leave a task queued. A lost acknowledgement after a successful send can cause a retry. Handlers that perform external effects still need idempotency.
 
+The periodic wakeup and delayed fetch share a database query for eligible tasks. Future children wait without loading their payloads into Ruby. A cancellation or an expired parent can end the wait early. The worker checks the stored delay and deadlines again before delivery.
+
 ## Optional Synapse routing
 
 Load [lex-synapse](https://github.com/LegionIO/lex-synapse) to evaluate explicitly wrapped relationships before creating their child tasks. An accepted evaluation supplies the child arguments directly and skips the ordinary condition and transformation stages. Synapse output must be a Hash.

@@ -120,12 +120,20 @@ module Legion
           end
 
           def tasker_blocked_status(task:, now: Time.now)
-            return task_status(name: :cancelled) if task[:cancelled_at] || [task_status(name: :cancelled), 'cancelled', 'canceled'].include?(task[:status])
-            return task_status(name: :expired) if [task_status(name: :expired), 'expired', 'timeout', 'timed_out'].include?(task[:status])
+            return task_status(name: :cancelled) if task[:cancelled_at] || tasker_cancelled_statuses.include?(task[:status])
+            return task_status(name: :expired) if tasker_expired_statuses.include?(task[:status])
 
             deadline = task[:deadline_at]
             deadline = Time.parse(deadline) if deadline.is_a?(String)
             task_status(name: :expired) if deadline && deadline <= now
+          end
+
+          def tasker_cancelled_statuses
+            [task_status(name: :cancelled), 'cancelled', 'canceled']
+          end
+
+          def tasker_expired_statuses
+            [task_status(name: :expired), 'expired', 'timeout', 'timed_out']
           end
 
           def tasker_deliver(task:, dispatch:)

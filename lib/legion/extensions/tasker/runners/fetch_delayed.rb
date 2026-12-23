@@ -17,9 +17,11 @@ module Legion
             counts = { success: true, dispatched: 0, cancelled: 0, expired: 0 }
             limit = settings.fetch(:delayed_batch_size)
             unroutable = nil
-            tasker_find_delayed.each do |task|
+            pending = tasker_pending(now: now)
+            pending.order(Sequel[:tasks][:created], Sequel[:tasks][:id]).each do |row|
               break if counts.values_at(:dispatched, :cancelled, :expired).sum >= limit
 
+              task = row.values
               blocked, payload = tasker_delayed_work(task: task, now: now)
               if blocked
                 changed = Legion::Data::Model::Task.where(id: task[:id], status: task_status(name: :delayed)).update(status: blocked)
@@ -44,7 +46,7 @@ module Legion
 
           def push(now: Time.now, **)
             return { success: false, requested: false, reason: :data_unavailable } unless data_connected?
-            return { success: true, requested: false } unless tasker_poll_required?(now: now)
+            return { success: true, requested: false } if tasker_pending(now: now).empty?
 
             Legion::Extensions::Tasker::Transport::Messages::FetchDelayed.new.publish!
             { success: true, requested: true }
@@ -53,9 +55,9 @@ module Legion
           private
 
           def tasker_delayed_work(task:, now:)
-            parent = Legion::Data::Model::Task[task[:parent_id]] if task[:parent_id]
+            parent = { status: task[:parent_status], cancelled_at: task[:parent_cancelled_at], deadline_at: task[:parent_deadline_at] }
             blocked = tasker_blocked_status(task: task, now: now)
-            blocked ||= tasker_blocked_status(task: parent.values, now: now) if parent
+            blocked ||= tasker_blocked_status(task: parent, now: now) if task[:parent_id]
             return [blocked, nil] if blocked
 
             payload = tasker_stored_payload(task: task)
@@ -66,30 +68,43 @@ module Legion
             [blocked, payload]
           end
 
-          def tasker_poll_required?(now:)
-            pending = Legion::Data::Model::Task.where(status: task_status(name: :delayed))
-            !pending.where(tasker_due(now: now)).empty?
+          def tasker_pending(now:)
+            model = Legion::Data::Model::Task
+            task = Sequel[:tasks]
+            parent = Sequel[:tasker_parent]
+            pending = model.where(task[:status] => task_status(name: :delayed))
+                           .left_join(Sequel.as(:tasks, :tasker_parent), id: task[:parent_id])
+                           .select_all(:tasks)
+                           .select_append(parent[:status].as(:parent_status), parent[:cancelled_at].as(:parent_cancelled_at))
+            ready = Sequel.|(tasker_due(now: now), Sequel.~(task[:cancelled_at] => nil), Sequel.~(parent[:cancelled_at] => nil),
+                             parent[:status] => tasker_cancelled_statuses + tasker_expired_statuses)
+            if model.columns.include?(:deadline_at)
+              pending = pending.select_append(parent[:deadline_at].as(:parent_deadline_at))
+              ready = Sequel.|(ready, task[:deadline_at] <= now, parent[:deadline_at] <= now)
+            end
+            pending.where(ready)
           end
 
           # Test eligibility in the database. Only 0.3.x rows can lack task_delay and need the saved relationship delay.
           def tasker_due(now:)
+            task = Sequel[:tasks]
             database = Legion::Data::Model::Task.db.database_type
             historical = case database
                          when :postgres
-                           Sequel.cast(Sequel.function(:json_extract_path_text, Sequel.cast(:payload, :json), 'delay'), Float)
+                           Sequel.cast(Sequel.function(:json_extract_path_text, Sequel.cast(task[:payload], :json), 'delay'), Float)
                          when :sqlite, :mysql
-                           Sequel.function(:json_extract, :payload, '$.delay')
+                           Sequel.function(:json_extract, task[:payload], '$.delay')
                          end
-            delay = Sequel.function(:coalesce, :task_delay, historical, settings.fetch(:default_delay_seconds))
+            delay = Sequel.function(:coalesce, task[:task_delay], historical, settings.fetch(:default_delay_seconds))
             case database
             when :sqlite
-              Sequel.function(:julianday, :created, Sequel.join([delay, ' seconds'])) <= Sequel.function(:julianday, now)
+              Sequel.function(:julianday, task[:created], Sequel.join([delay, ' seconds'])) <= Sequel.function(:julianday, now)
             when :postgres
-              Sequel.extract(:epoch, Sequel.cast(now, Time) - Sequel[:created]) >= delay
+              Sequel.extract(:epoch, Sequel.cast(now, Time) - task[:created]) >= delay
             when :mysql
-              Sequel.function(:unix_timestamp, :created) + delay <= Sequel.function(:unix_timestamp, now)
+              Sequel.function(:unix_timestamp, task[:created]) + delay <= Sequel.function(:unix_timestamp, now)
             else
-              Sequel[:created] <= now
+              task[:created] <= now
             end
           end
         end
