@@ -1,5 +1,8 @@
 # frozen_string_literal: true
 
+require 'legion/transport'
+require 'legion/transport/exchanges/task'
+
 module Legion
   module Extensions
     module Tasker

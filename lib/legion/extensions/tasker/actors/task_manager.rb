@@ -5,8 +5,6 @@ module Legion
     module Tasker
       module Actor
         class TaskManager < Legion::Extensions::Actors::Subscription
-          trusted_internal true
-
           def use_runner?
             false
           end

@@ -1,0 +1,121 @@
+# frozen_string_literal: true
+
+require 'spec_helper'
+require 'legion/extensions/tasker/runners/fetch_delayed'
+require 'legion/extensions/tasker/data/delayed_dispatch_migration'
+
+RSpec.describe Legion::Extensions::Tasker::Data::DelayedDispatchMigration do
+  let(:migration_path) { File.expand_path('../../../../../lib/legion/extensions/tasker/data/migrations', __dir__) }
+
+  let(:runner) { Legion::Extensions::Tasker::Runners::FetchDelayed }
+
+  def legacy_delayed_task(fixture:, **overrides)
+    parent_id = fixture[:parent][:id]
+    snapshot = {
+      function: 'consume',
+      runner_class: 'Example::Target', runner_routing_key: 'example.target.consume',
+      delay: 30, conditions: '{"all":[]}', transformation: '{}', engine: 'erb',
+      parent_id: parent_id, master_id: parent_id, routing_key: 'task.subtask.conditioner',
+      results: { value: 42 }, payload: completion_options(fixture: fixture, deadline_at: Time.now + 600)
+    }.merge(overrides)
+    Legion::Data::Model::Task.create(relationship_id: fixture[:relationship].id, function_id: fixture[:action].id,
+                                     parent_id: parent_id, master_id: parent_id, status: 'task.delayed', payload: Legion::JSON.dump(snapshot))
+  end
+
+  def migrate(target: 2)
+    Sequel::Migrator.run(TASKER_SPEC_DB, migration_path, table: :tasker_schema_info, target: target)
+  end
+
+  def backups
+    require 'legion/extensions/tasker/data/delayed_dispatch_backup'
+    Legion::Data::Model::TaskerDelayedDispatchBackup
+  end
+
+  it 'opens an empty schema and supports repeated upgrades and rollback' do
+    expect(migrate).to eq(2)
+    expect(migrate).to eq(2)
+    expect(backups.count).to eq(0)
+    expect(migrate(target: 0)).to eq(0)
+    expect(TASKER_SPEC_DB.table_exists?(:tasker_delayed_dispatch_backups)).to be(false)
+  end
+
+  it 'verifies the old flat child without rewriting it, then uses its own delay, original args and template' do
+    fixture = seed_relationship
+    task = legacy_delayed_task(fixture: fixture)
+    payload = task[:payload]
+    fixture[:relationship].update(delay: 900, conditions: nil, transformation: '{"changed":true}', engine: 'liquid')
+    expect(migrate).to eq(2)
+    expect(task.refresh[:payload]).to eq(payload)
+    expect(backups.count).to eq(0)
+    expect(runner.push(now: task[:created] + 29)).to include(requested: false)
+    expect(runner.fetch(now: task[:created] + 29)).to include(dispatched: 0)
+    receiver = bind_task_receiver(exchange: 'task')
+    expect(runner.fetch(now: task[:created] + 30)).to include(dispatched: 1)
+    expect(Timeout.timeout(5) { receiver.pop }).to include(task_id: task.id, function_id: fixture[:action].id,
+                                                           args: { value: 42 }, function_args: { original: 'input' },
+                                                           conditions: '{"all":[]}', transformation: '{}', engine: 'erb', tenant_id: 'tenant')
+    expect(task.refresh[:status]).to eq('conditioner.queued')
+  end
+
+  it 'names an invalid historical target without mutating either row' do
+    fixture = seed_relationship
+    valid = legacy_delayed_task(fixture: fixture)
+    invalid = legacy_delayed_task(fixture: fixture, runner_class: nil)
+    originals = [valid[:payload], invalid[:payload]]
+    expect { migrate }.to raise_error(/task #{invalid.id}.*runner_class/)
+    expect([valid.refresh[:payload], invalid.refresh[:payload]]).to eq(originals)
+    expect(backups.count).to eq(0)
+  end
+
+  def previously_migrated_child(fixture:)
+    task = legacy_delayed_task(fixture: fixture)
+    original = task.values.slice(:payload, :task_delay, :depth)
+    envelope = { event_key: "task:#{task.id}:legacy-dispatch", message_type: 'dynamic',
+                 options: { task_id: task.id, function_id: task[:function_id], function: 'consume',
+                            runner_class: 'Example::Target', tenant_id: 'tenant',
+                            routing_key: 'example.target.consume', args: { value: 42 } } }
+    converted = { payload: Legion::JSON.dump(envelope), task_delay: 30, depth: 1 }
+    task.update(converted)
+    backups.dataset.insert(task_id: task.id, original_values: Legion::JSON.dump(original), canonical_values: Legion::JSON.dump(converted))
+    [task, original]
+  end
+
+  it 'can roll back a previously converted delayed row while still unchanged' do
+    migrate
+    task, original = previously_migrated_child(fixture: seed_relationship)
+    migrate(target: 1)
+    expect(task.refresh.values).to include(original)
+    expect(backups.count).to eq(0)
+  end
+
+  it 'preserves prior backups when opening a migrated schema and refuses rollback after delivery' do
+    migrate
+    task, = previously_migrated_child(fixture: seed_relationship)
+    expect(migrate).to eq(2)
+    receiver = bind_task_receiver(exchange: 'example')
+    expect(runner.fetch(now: task[:created] + 30)).to include(dispatched: 1)
+    expect(Timeout.timeout(5) { receiver.pop }).to include(task_id: task.id, args: { value: 42 })
+    expect { migrate(target: 0) }.to raise_error(/task #{task.id}/)
+    expect(backups.count).to eq(1)
+    expect(task.refresh[:status]).to eq('task.queued')
+  end
+
+  it 'preserves recovery information if a historical schema cannot represent the backup' do
+    migrate
+    task, original = previously_migrated_child(fixture: seed_relationship)
+    backup = backups[task.id]
+    backup.update(original_values: Legion::JSON.dump(original.merge(deadline_at: Time.now)))
+    expect { migrate(target: 0) }.to raise_error(/task #{task.id}.*deadline_at/)
+    expect(backups.count).to eq(1)
+    expect(task.refresh[:depth]).to eq(1)
+  end
+
+  it 'protects backups referenced by a historical pending dispatch' do
+    migrate
+    task, = previously_migrated_child(fixture: seed_relationship)
+    TASKER_SPEC_DB.create_table(:task_dispatches, as: backups.select(:task_id))
+    expect { migrate(target: 0) }.to raise_error(/dispatched task #{task.id}/)
+    expect(backups.count).to eq(1)
+    expect(task.refresh[:depth]).to eq(1)
+  end
+end

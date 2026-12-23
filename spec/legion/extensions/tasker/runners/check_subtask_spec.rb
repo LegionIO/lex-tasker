@@ -11,6 +11,28 @@ RSpec.describe Legion::Extensions::Tasker::Runners::CheckSubtask do
     @staged = bind_task_receiver(exchange: 'task')
   end
 
+  it 'accepts an untracked Poll result and the host symbol function with original arguments' do
+    fixture = seed_relationship
+    fixture[:action].runner.update(routing_key: 'example.runners.target')
+    options = { runner_class: 'Example::Source', function: :produce, polling: true, tenant_id: 'tenant',
+                result: { answer: 42 }, original_args: { question: 'meaning' } }
+    result = runner.check_subtasks(**options)
+    task = Legion::Data::Model::Task[result[:task_ids].first]
+    expect(task[:parent_id]).to be_nil
+    expect(Timeout.timeout(5) { @received.pop }).to include(task_id: task.id, args: { answer: 42 },
+                                                            runner_routing_key: 'example.runners.target.consume',
+                                                            function_args: { question: 'meaning' })
+  end
+
+  it 'does not publish inactive or local-only actions' do
+    fixture = seed_relationship
+    fixture[:action].update(remote_invocable: false)
+    expect(runner.check_subtasks(**completion_options(fixture: fixture))).to include(created: 0)
+    fixture[:action].update(remote_invocable: true, active: false)
+    expect(runner.check_subtasks(**completion_options(fixture: fixture))).to include(created: 0)
+    expect(@received).to be_empty
+  end
+
   it 'creates a real child row and publishes its target arguments and lineage' do
     fixture = seed_relationship
     result = runner.check_subtasks(**completion_options(fixture: fixture))
@@ -50,7 +72,7 @@ RSpec.describe Legion::Extensions::Tasker::Runners::CheckSubtask do
     expect(first[:task_ids].uniq.length).to eq(2)
     messages = Timeout.timeout(5) { Array.new(2) { @received.pop } }
     expect(messages.map { |message| message[:args] }).to contain_exactly({ value: 1 }, { value: 2 })
-    expect(TASKER_SPEC_DB[:tasks].where(parent_id: fixture[:parent][:id]).count).to eq(2)
+    expect(Legion::Data::Model::Task.where(parent_id: fixture[:parent][:id]).count).to eq(2)
   end
 
   it 'rejects the entire fanout before inserting children when the configured bound is exceeded' do
@@ -58,7 +80,7 @@ RSpec.describe Legion::Extensions::Tasker::Runners::CheckSubtask do
     Legion::Settings.with_overlay(extensions: { tasker: { execution: { max_fanout: 1 } } }) do
       expect { runner.check_subtasks(**completion_options(fixture: fixture, results: [{ x: 1 }, { x: 2 }])) }.to raise_error(ArgumentError, /fanout/)
     end
-    expect(TASKER_SPEC_DB[:tasks].where(parent_id: fixture[:parent][:id]).count).to eq(0)
+    expect(Legion::Data::Model::Task.where(parent_id: fixture[:parent][:id]).count).to eq(0)
   end
 
   it 'uses persisted depth so stale message metadata cannot bypass the chain bound' do
@@ -73,6 +95,6 @@ RSpec.describe Legion::Extensions::Tasker::Runners::CheckSubtask do
     fixture = seed_relationship
     Legion::Data::Model::Task[fixture[:parent][:id]].update(cancelled_at: Time.now)
     expect(runner.check_subtasks(**completion_options(fixture: fixture))).to include(subtasks: 0, status: 'task.cancelled')
-    expect(TASKER_SPEC_DB[:tasks].where(parent_id: fixture[:parent][:id]).count).to eq(0)
+    expect(Legion::Data::Model::Task.where(parent_id: fixture[:parent][:id]).count).to eq(0)
   end
 end

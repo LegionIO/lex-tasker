@@ -21,6 +21,7 @@ module Legion
 
       def self.default_settings
         {
+          options:                       {},
           delayed_poll_interval_seconds: 1,
           delayed_batch_size:            100,
           default_delay_seconds:         0,
@@ -30,7 +31,7 @@ module Legion
             purge_age_seconds:  2_678_400,
             purge_limit:        100,
             queued_age_seconds: 3600,
-            recovery_limit:     100,
+            recovery_limit:     10,
             queued_statuses:    %i[queued conditioner_queued transformer_queued]
           },
           transport:                     {

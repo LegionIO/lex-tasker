@@ -3,14 +3,64 @@
 require 'spec_helper'
 require 'legion/extensions/tasker/runners/check_subtask'
 require 'legion/extensions/tasker/runners/fetch_delayed'
+require 'legion/extensions/tasker/transport/exchanges/tasker'
 
 RSpec.describe Legion::Extensions::Tasker::Runners::FetchDelayed do
   subject(:runner) { described_class }
   let(:creator) { Legion::Extensions::Tasker::Runners::CheckSubtask }
+  let(:wakeup) { Legion::Extensions::Tasker::Transport::Messages::FetchDelayed }
+
+  it 'skips idle wakeups, including a future backlog, and sends only when the first job is due' do
+    receiver = bind_task_receiver(exchange: 'task', tenant_id: nil)
+    expect(runner.push).to include(requested: false)
+    fixture = seed_relationship(delay: 600)
+    child = Legion::Data::Model::Task[creator.check_subtasks(**completion_options(fixture: fixture))[:task_ids].first]
+    expect(runner.push(now: child[:created] + 599)).to include(requested: false)
+    expect(receiver).to be_empty
+    expect(runner.push(now: child[:created] + 600)).to include(requested: true)
+    expect(Timeout.timeout(5) { receiver.pop }).to be_a(Hash)
+  end
+
+  it 'does not query a disconnected database or publish a wakeup' do
+    expect(Legion::Data::Model::Task).not_to receive(:where)
+    expect(wakeup).not_to receive(:new)
+    Legion::Settings.with_overlay(data: { connected: false }) do
+      expect(runner.push).to include(requested: false, reason: :data_unavailable)
+    end
+  end
+
+  it 'propagates real transport errors from wakeups when work is due' do
+    fixture = seed_relationship(delay: 1)
+    child = Legion::Data::Model::Task[creator.check_subtasks(**completion_options(fixture: fixture))[:task_ids].first]
+    @tasker_queues.each(&:delete)
+    @tasker_queues.clear
+    expect { runner.push(now: child[:created] + 2) }.to raise_error(Legion::Transport::PublishRejected)
+    expect(child.refresh[:status]).to eq('task.delayed')
+  end
 
   before do
     @received = bind_task_receiver(exchange: 'example')
     @staged = bind_task_receiver(exchange: 'task')
+  end
+
+  it 'dispatches a delayed CLI row without a relationship or payload only when due' do
+    fixture = seed_relationship
+    task = Legion::Data::Model::Task.create(function_id: fixture[:action].id, status: 'task.delayed',
+                                            function_args: Legion::JSON.dump({ message: 'later' }), task_delay: 30)
+    received = bind_task_receiver(exchange: 'example', tenant_id: nil)
+    expect(runner.fetch(now: task[:created] + 29)).to include(dispatched: 0)
+    expect(runner.fetch(now: task[:created] + 30)).to include(dispatched: 1)
+    expect(Timeout.timeout(5) { received.pop }).to include(task_id: task.id, args: { message: 'later' })
+    expect(task.refresh[:status]).to eq('task.queued')
+  end
+
+  it 'does not dispatch a function made local-only while waiting' do
+    fixture = seed_relationship(delay: 20)
+    task = Legion::Data::Model::Task[creator.check_subtasks(**completion_options(fixture: fixture))[:task_ids].first]
+    fixture[:action].update(remote_invocable: false)
+    expect(runner.fetch(now: task[:created] + 20)).to include(dispatched: 0)
+    expect(task.refresh[:status]).to eq('task.blocked')
+    expect(@received).to be_empty
   end
 
   { 'cancelled' => 'task.cancelled', 'expired' => 'task.expired' }.each do |status, expected|
@@ -104,5 +154,17 @@ RSpec.describe Legion::Extensions::Tasker::Runners::FetchDelayed do
     expect(runner.fetch(now: child[:created] + 2)).to include(dispatched: 1)
     expect(Timeout.timeout(5) { received.pop }[:task_id]).to eq(child.id)
     expect(child.refresh[:status]).to eq('task.queued')
+  end
+
+  it 'keeps a missing target binding visible without starving the next due queue' do
+    fixture = seed_relationship(delay: 1)
+    child = Legion::Data::Model::Task[creator.check_subtasks(**completion_options(fixture: fixture))[:task_ids].first]
+    fixture[:relationship].update(conditions: '{"all":[]}')
+    other = Legion::Data::Model::Task.create(function_id: fixture[:trigger].id, status: 'task.completed')
+    due = creator.check_subtasks(**completion_options(fixture: fixture, task_id: other.id))[:task_ids].first
+    @tasker_queues.shift.delete
+    expect { runner.fetch(now: Time.now + 2) }.to raise_error(Legion::Transport::PublishRejected)
+    expect(child.refresh[:status]).to eq('task.delayed')
+    expect(Timeout.timeout(5) { @staged.pop }).to include(task_id: due)
   end
 end

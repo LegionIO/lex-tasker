@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'legion/extensions/tasker'
+require 'legion/transport'
 
 module Legion
   module Extensions

@@ -7,38 +7,46 @@ module Legion
     module Tasker
       module Runners
         module CheckSubtask
-          extend self # -- Runner module methods need the included helpers.
+          extend self
 
           include Legion::Extensions::Tasker::Helpers::TaskFinder
 
           def check_subtasks(runner_class:, function:, **opts)
-            trigger = tasker_find_trigger(runner_class: runner_class, function: function)
+            trigger = find_trigger(runner_class: runner_class, function: function)
             return { success: true, subtasks: 0, created: 0 } unless trigger
 
-            parent = Legion::Data::Model::Task[opts.fetch(:task_id)]
-            raise ArgumentError, 'subtask parent does not exist' unless parent
-
-            blocked = tasker_blocked_status(task: parent.values)
-            blocked ||= tasker_blocked_status(task: opts)
+            parent = tasker_parent(task_id: opts[:task_id])
+            blocked = tasker_blocked_status(task: parent) || tasker_blocked_status(task: opts)
             return { success: true, subtasks: 0, created: 0, status: blocked } if blocked
 
-            relationships = tasker_find_subtasks(trigger_id: trigger[:function_id]).select do |relationship|
+            relationships = find_subtasks(trigger_id: trigger[:function_id]).select do |relationship|
               relationship[:allow_new_chains] || (relationship[:chain_id] && relationship[:chain_id] == opts[:chain_id])
             end
-            results = opts.fetch(:results) { opts.fetch(:result, opts.fetch(:args, {})) }
+            results = opts.fetch(:result) { opts.fetch(:results, opts.fetch(:args, {})) }
             results = [results] unless results.is_a?(Array)
-            depth = tasker_child_depth(parent: parent.values, context: opts, count: relationships.length * results.length)
+            depth = tasker_child_depth(parent: parent, context: opts, count: relationships.length * results.length)
 
             children = relationships.flat_map do |relationship|
-              results.map do |result|
-                tasker_create_child(relationship: relationship, parent: parent.values, trigger: trigger,
-                                    result: result, depth: depth, context: opts)
+              results.each_with_index.filter_map do |result, index|
+                tasker_create_child(relationship: relationship, parent: parent, trigger: trigger,
+                                    result: result, index: index, depth: depth, context: opts)
               end
             end
-            { success: true, subtasks: children.length, created: children.length, task_ids: children.map { |child| child[:id] } }
+            { success: true, subtasks: children.length, created: children.count { |child| child[:created] },
+              task_ids: children.map { |child| child[:task][:id] } }
           end
 
           private
+
+          def tasker_parent(task_id:)
+            # Poll and untracked Runner invocations legitimately have no parent.
+            return { depth: 0 } if task_id.nil?
+
+            parent = Legion::Data::Model::Task[task_id]
+            raise ArgumentError, 'subtask parent does not exist' unless parent
+
+            parent.values
+          end
 
           def tasker_child_depth(parent:, context:, count:)
             policy = settings.fetch(:execution)
@@ -49,27 +57,88 @@ module Legion
             depth
           end
 
-          def tasker_create_child(relationship:, parent:, trigger:, result:, depth:, context:)
+          def tasker_create_child(relationship:, parent:, trigger:, result:, index:, depth:, context:)
+            key = "task:#{parent[:id]}:relationship:#{relationship[:relationship_id]}:child:#{index}" if parent[:id]
+            existing = tasker_existing_child(key: key) if key
+            return tasker_deliver_child(task: existing, created: false) if existing
+
             delay = tasker_delay_seconds(delay: relationship[:delay])
-            metadata = context.slice(*Legion::Transport::Task::Protocol::METADATA_FIELDS).except(:task_id, :message_id)
-            envelope = metadata.merge(relationship.slice(:relationship_id, :chain_id, :function_id, :function, :runner_class,
-                                                         :runner_routing_key, :debug, :conditions, :transformation, :engine, :schema, :engine_options).compact)
-            envelope.merge!(args: result.is_a?(Hash) ? result : context.fetch(:args, {}), results: result,
-                            function_args: context.fetch(:function_args, context.fetch(:args, {})),
-                            parent_id: parent[:id], master_id: parent[:master_id] || parent[:id], depth: depth,
-                            trigger_runner_id: trigger[:runner_id], trigger_function_id: trigger[:function_id])
+            evaluation = tasker_evaluate_synapse(relationship: relationship, payload: result)
+            if evaluation[:wrapped]
+              return unless evaluation[:allowed]
+
+              result = evaluation.fetch(:result)
+              raise ArgumentError, 'synapse output must be a Hash for task dispatch' unless result.is_a?(Hash)
+
+              relationship = relationship.except(:conditions, :transformation, :engine, :engine_options)
+            end
+
+            envelope = tasker_child_envelope(relationship: relationship, parent: parent, trigger: trigger, result: result, depth: depth, context: context)
+            envelope = envelope.except(:engine, :engine_options) if evaluation[:wrapped]
+            envelope[:synapse_signal_id] = evaluation[:signal_id] if evaluation[:wrapped] && evaluation[:signal_id]
             stage = tasker_stage(envelope: envelope)
             envelope[:routing_key] = stage[:routing_key]
-            dispatch = { message_type: stage[:message_type], options: envelope }
             values = {
               relationship_id: relationship[:relationship_id], function_id: relationship[:function_id],
               parent_id: parent[:id], master_id: envelope[:master_id], depth: depth,
-              status: delay.positive? ? task_status(name: :delayed) : stage[:status],
-              task_delay: delay.ceil, payload: json_dump(dispatch), function_args: json_dump(envelope[:args])
+              status: task_status(name: :delayed), task_delay: delay.ceil,
+              payload: json_dump({ message_type: stage[:message_type], options: envelope }), function_args: json_dump(envelope[:args])
             }
-            task = Legion::Data::Model::Task.create(values)
-            tasker_publish(message_type: dispatch[:message_type], options: envelope.merge(task_id: task.id)) unless delay.positive?
-            task.values
+            child = tasker_store_child(key: key, values: values)
+            tasker_deliver_child(**child) if child
+          end
+
+          def tasker_evaluate_synapse(relationship:, payload:)
+            # Synapse is an optional extension. Unwrapped relationships use the ordinary stages.
+            return { wrapped: false } unless defined?(Legion::Extensions::Synapse::Integration)
+
+            Legion::Extensions::Synapse::Integration.evaluate_relationship(relationship_id: relationship[:relationship_id], payload: payload)
+          end
+
+          def tasker_child_envelope(relationship:, parent:, trigger:, result:, depth:, context:)
+            metadata = context.slice(*Legion::Transport::Task::Protocol::METADATA_FIELDS).except(:task_id, :message_id)
+            envelope = metadata.merge(relationship.slice(:relationship_id, :chain_id, :function_id, :function, :runner_class, :runner_id,
+                                                         :runner_routing_key, :debug, :conditions, :transformation, :engine, :schema, :engine_options).compact)
+            original = context.fetch(:original_args) { context.fetch(:function_args, context.fetch(:args, {})) }
+            envelope.merge!(args: result.is_a?(Hash) ? result : context.fetch(:args, original), results: result, function_args: original,
+                            parent_id: parent[:id], master_id: parent[:master_id] || context[:master_id] || parent[:id], depth: depth,
+                            trigger_runner_id: trigger[:runner_id], trigger_function_id: trigger[:function_id])
+            deadlines = [parent[:deadline_at], context[:deadline_at]].compact.map { |value| value.is_a?(String) ? Time.parse(value) : value }
+            envelope[:deadline_at] = deadlines.min unless deadlines.empty?
+            envelope
+          end
+
+          def tasker_existing_child(key:)
+            model = Legion::Data::Model::Task
+            child = model.first(idempotency_key: model.idempotency_key_for(key))
+            child ||= model.first(execution_key: key) if model.columns.include?(:execution_key)
+            child&.values
+          end
+
+          def tasker_store_child(key:, values:)
+            model = Legion::Data::Model::Task
+            return { created: true, task: model.create(values).values } unless key
+
+            # Data's idempotency index is non-unique. Serialize just the child check and insert.
+            options = model.db.database_type == :sqlite ? { mode: :immediate } : {}
+            model.db.transaction(**options) do
+              parent = model.where(id: values[:parent_id]).for_update.first
+              raise ArgumentError, 'subtask parent does not exist' unless parent
+              next if tasker_blocked_status(task: parent.values)
+
+              existing = tasker_existing_child(key: key)
+              next { created: false, task: existing } if existing
+
+              values[:idempotency_key] = model.idempotency_key_for(key)
+              { created: true, task: model.create(values).values }
+            end
+          end
+
+          def tasker_deliver_child(task:, created:)
+            if task[:status] == task_status(name: :delayed) && task[:task_delay]&.zero?
+              tasker_deliver(task: task, dispatch: tasker_dispatch_from_task(task: task))
+            end
+            { created: created, task: task }
           end
         end
       end

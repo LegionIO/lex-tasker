@@ -6,6 +6,33 @@ require 'legion/extensions/tasker/runners/task_manager'
 RSpec.describe Legion::Extensions::Tasker::Runners::TaskManager do
   subject(:runner) { described_class }
 
+  it 'retains the original age units in days for purging and hours for queued expiry' do
+    now = Time.now
+    old = Legion::Data::Model::Task.create(created: now - (3 * 86_400), status: 'task.completed')
+    recent = Legion::Data::Model::Task.create(created: now - 86_400, status: 'task.completed')
+    stale = Legion::Data::Model::Task.create(created: now - 10_800, status: 'task.queued')
+    fresh = Legion::Data::Model::Task.create(created: now - 5400, status: 'task.queued')
+    expect(runner.purge_old(age: 2, now: now)).to include(deleted: 1)
+    expect(Legion::Data::Model::Task[old.id]).to be_nil
+    expect(recent.refresh[:status]).to eq('task.completed')
+    expect(runner.expire_queued(age: 2, now: now)).to include(expired: 1)
+    expect(stale.refresh[:status]).to eq('task.expired')
+    expect(fresh.refresh[:status]).to eq('task.queued')
+  end
+
+  it 'limits wildcard cleanup to terminal records even for the old age keyword' do
+    now = Time.now
+    active = Legion::Data::Model::Task.create(created: now - (3 * 86_400), status: 'task.running')
+    Legion::Data::Model::Task.create(created: now - (3 * 86_400), status: 'task.failed')
+    expect(runner.purge_old(age: 1, status: '*', now: now)).to include(deleted: 1)
+    expect(active.refresh[:status]).to eq('task.running')
+  end
+
+  it 'stores the CLI delay in seconds' do
+    result = runner.generate_task_id(function_id: nil, status: 'task.delayed', args: { message: 'later' }, delay: 30)
+    expect(Legion::Data::Model::Task[result[:task_id]][:task_delay]).to eq(30)
+  end
+
   it 'creates one task with serialized arguments and payload' do
     result = nil
     expect do

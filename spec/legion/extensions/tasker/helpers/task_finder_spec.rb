@@ -11,7 +11,7 @@ RSpec.describe Legion::Extensions::Tasker::Helpers::TaskFinder do
     trigger = client.tasker_find_trigger(runner_class: 'Example::Source', function: 'produce')
     relationships = client.tasker_find_subtasks(trigger_id: trigger[:function_id])
 
-    expect(trigger).to eq(function_id: fixture[:trigger].id, runner_id: fixture[:trigger][:runner_id])
+    expect(trigger).to eq(function_id: fixture[:trigger].id, runner_id: fixture[:trigger][:runner_id], namespace: 'Example::Source')
     expect(relationships.first).to be_a(Hash)
     expect(relationships.first).to include(relationship_id: fixture[:relationship].id, function_id: fixture[:action].id,
                                            runner_class: 'Example::Target', runner_routing_key: 'example.target.consume', engine: 'erb')

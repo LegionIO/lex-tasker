@@ -6,6 +6,19 @@ require 'legion/extensions/tasker/runners/updater'
 RSpec.describe Legion::Extensions::Tasker::Runners::Updater do
   subject(:runner) { described_class }
 
+  it 'acknowledges stale updates without replacing a completed task or its result' do
+    task = Legion::Data::Model::Task.create(status: 'task.completed', results: '{"answer":42}')
+    expect(runner.update_status(task_id: task.id, status: 'task.queued', results: { answer: 'late' })).to include(success: true, changed: false)
+    expect(task.refresh[:status]).to eq('task.completed')
+    expect(Legion::JSON.load(task[:results])).to eq(answer: 42)
+  end
+
+  it 'honors an explicit expected status on the public model' do
+    task = Legion::Data::Model::Task.create(status: 'task.running')
+    expect(runner.update_status(task_id: task.id, status: 'task.expired', expected_status: 'task.queued')).to include(changed: false)
+    expect(task.refresh[:status]).to eq('task.running')
+  end
+
   it 'updates the requested task status and serializes its result' do
     task = Legion::Data::Model::Task.create(status: 'task.running')
     other = Legion::Data::Model::Task.create(status: 'task.queued')

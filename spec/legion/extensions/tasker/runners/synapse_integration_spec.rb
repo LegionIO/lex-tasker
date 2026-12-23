@@ -1,0 +1,169 @@
+# frozen_string_literal: true
+
+require 'spec_helper'
+require 'legion/extensions/tasker/runners/check_subtask'
+require 'legion/extensions/tasker/runners/fetch_delayed'
+
+RSpec.describe 'Optional synapse relationship integration' do
+  let(:integration) { double('SynapseIntegration') }
+  let(:runner) { Legion::Extensions::Tasker::Runners::CheckSubtask }
+  let(:delayed) { Legion::Extensions::Tasker::Runners::FetchDelayed }
+  let(:fixture) { seed_relationship(conditions: '{"all":[]}', transformation: '{"old":true}', engine: 'erb') }
+  let(:options) { completion_options(fixture: fixture) }
+
+  before do
+    stub_const('Legion::Extensions::Synapse::Integration', integration)
+    allow(integration).to receive(:attach_task).and_return(success: true)
+    allow(integration).to receive(:evaluate_relationship).and_return(wrapped: true, allowed: true, result: { mapped: 7 }, signal_id: 123)
+  end
+
+  it 'evaluates before task creation and records signal correlation before direct delivery' do
+    receiver = bind_task_receiver(exchange: 'example')
+    expect(integration).to receive(:evaluate_relationship).with(relationship_id: fixture[:relationship].id, payload: { value: 42 }).ordered
+    expect(integration).to receive(:attach_task).with(signal_id: 123, task_id: kind_of(Integer), runner_class: 'Example::Target',
+                                                      function: 'consume').ordered do |task_id:, **|
+      child = Legion::Data::Model::Task[task_id]
+      expect(Legion::JSON.load(child[:payload])[:options]).to include(args: { mapped: 7 }, results: { mapped: 7 }, synapse_signal_id: 123)
+      expect(receiver).to be_empty
+    end
+    result = runner.check_subtasks(**options)
+    message = Timeout.timeout(5) { receiver.pop }
+    expect(message).to include(task_id: result[:task_ids].first, args: { mapped: 7 }, results: { mapped: 7 })
+    expect(message.keys).not_to include(:conditions, :transformation, :engine, :synapse_signal_id)
+  end
+
+  it 'does not create a child for a rejected evaluation' do
+    allow(integration).to receive(:evaluate_relationship).and_return(wrapped: true, allowed: false)
+    expect(runner.check_subtasks(**options)).to include(subtasks: 0, created: 0)
+    expect(Legion::Data::Model::Task.where(parent_id: fixture[:parent][:id])).to be_empty
+    expect(integration).not_to have_received(:attach_task)
+  end
+
+  it 'honors a cancellation that arrives during evaluation' do
+    allow(integration).to receive(:evaluate_relationship) do
+      Legion::Data::Model::Task[fixture[:parent][:id]].update(cancelled_at: Time.now)
+      { wrapped: true, allowed: true, result: { mapped: 7 }, signal_id: 123 }
+    end
+    expect(runner.check_subtasks(**options)).to include(subtasks: 0, created: 0)
+    expect(integration).not_to have_received(:attach_task)
+  end
+
+  it 'keeps the ordinary conditions and transformation for an unwrapped relationship' do
+    receiver = bind_task_receiver(exchange: 'task')
+    allow(integration).to receive(:evaluate_relationship).and_return(wrapped: false)
+    expect(runner.check_subtasks(**options)).to include(created: 1)
+    expect(Timeout.timeout(5) { receiver.pop }).to include(conditions: '{"all":[]}', transformation: '{"old":true}')
+    expect(integration).not_to have_received(:attach_task)
+  end
+
+  it 'reuses children after delivery and after completion without recording another evaluation' do
+    receiver = bind_task_receiver(exchange: 'example')
+    result = runner.check_subtasks(**options)
+    task = Legion::Data::Model::Task[result[:task_ids].first]
+    expect(Timeout.timeout(5) { receiver.pop }).to include(task_id: task.id)
+    expect(runner.check_subtasks(**options)).to include(created: 0, task_ids: [task.id])
+    task.update(status: 'task.completed')
+    expect(runner.check_subtasks(**options)).to include(created: 0, task_ids: [task.id])
+    expect(integration).to have_received(:evaluate_relationship).once
+    expect(integration).to have_received(:attach_task).once
+    expect(receiver).to be_empty
+  end
+
+  it 'publishes and attaches only one child when two deliveries race after evaluation', :concurrent_dispatch do
+    receiver = bind_task_receiver(exchange: 'example')
+    input = options
+    arrived = Queue.new
+    release = Queue.new
+    allow(integration).to receive(:evaluate_relationship) do
+      arrived << true
+      signal = release.pop(timeout: 5)
+      raise 'concurrent dispatch stalled' unless signal
+
+      { wrapped: true, allowed: true, signal_id: signal, result: { mapped: 7 } }
+    end
+    workers = Array.new(2) do
+      Thread.new do
+        Legion::Settings.with_overlay(data: { connected: true }, transport: { messages: { encrypt: false } }) do
+          runner.check_subtasks(**input)
+        end
+      end
+    end
+    2.times { expect(arrived.pop(timeout: 5)).to be(true) }
+    release << 123 << 124
+    replies = workers.map(&:value)
+    expect(replies.sum { |reply| reply[:created] }).to eq(1)
+    expect(replies.map { |reply| reply[:task_ids] }.uniq.size).to eq(1)
+    expect(integration).to have_received(:attach_task).once
+    expect(receiver.pop(timeout: 5)).to include(task_id: replies.first[:task_ids].first)
+    expect(receiver).to be_empty
+  ensure
+    release << 123 << 124
+    workers.each(&:join)
+    extension_id = fixture[:trigger].runner[:extension_id]
+    Legion::Data::Model::Task.where(parent_id: fixture[:parent][:id]).delete
+    Legion::Data::Model::Task.where(id: fixture[:parent][:id]).delete
+    fixture[:relationship].delete
+    Legion::Data::Model::Function.where(id: [fixture[:trigger].id, fixture[:action].id]).delete
+    Legion::Data::Model::Runner.where(extension_id: extension_id).delete
+    Legion::Data::Model::Extension.where(id: extension_id).delete
+  end
+
+  it 'rejects non-Hash output before creating a child' do
+    allow(integration).to receive(:evaluate_relationship).and_return(wrapped: true, allowed: true, result: 'invalid', signal_id: 123)
+    expect { runner.check_subtasks(**options) }.to raise_error(ArgumentError, /Hash/)
+    expect(Legion::Data::Model::Task.where(parent_id: fixture[:parent][:id])).to be_empty
+  end
+
+  it 'persists delayed correlation even if the plugin must be reloaded before publication' do
+    receiver = bind_task_receiver(exchange: 'example')
+    fixture[:relationship].update(delay: 10)
+    child = Legion::Data::Model::Task[runner.check_subtasks(**options)[:task_ids].first]
+    expect(child[:status]).to eq('task.delayed')
+    expect(integration).not_to have_received(:attach_task)
+    hide_const('Legion::Extensions::Synapse::Integration')
+    expect { delayed.fetch(now: child[:created] + 10) }.to raise_error(/integration unavailable/)
+    expect(receiver).to be_empty
+    expect(child.refresh[:status]).to eq('task.delayed')
+
+    stub_const('Legion::Extensions::Synapse::Integration', integration)
+    expect(delayed.fetch(now: child[:created] + 11)).to include(dispatched: 1)
+    expect(integration).to have_received(:evaluate_relationship).once
+    expect(integration).to have_received(:attach_task).with(signal_id: 123, task_id: child.id, runner_class: 'Example::Target', function: 'consume')
+    expect(Timeout.timeout(5) { receiver.pop }).to include(args: { mapped: 7 }, task_id: child.id)
+  end
+
+  it 'reports a failed attachment and preserves the same child for retry' do
+    receiver = bind_task_receiver(exchange: 'example')
+    allow(integration).to receive(:attach_task).and_raise(Sequel::DatabaseError, 'unavailable')
+    expect { runner.check_subtasks(**options) }.to raise_error(Sequel::DatabaseError, 'unavailable')
+    expect(receiver).to be_empty
+    child = Legion::Data::Model::Task.first(parent_id: fixture[:parent][:id])
+    expect(child[:status]).to eq('task.delayed')
+    allow(integration).to receive(:attach_task).and_return(success: true)
+    expect(runner.check_subtasks(**options)).to include(created: 0, task_ids: [child.id])
+    expect(Timeout.timeout(5) { receiver.pop }).to include(task_id: child.id)
+    expect(integration).to have_received(:evaluate_relationship).once
+  end
+
+  it 'retries an unroutable immediate publication with the same child and signal' do
+    expect { runner.check_subtasks(**options) }.to raise_error(Legion::Transport::PublishRejected)
+    child = Legion::Data::Model::Task.first(parent_id: fixture[:parent][:id])
+    expect(child[:status]).to eq('task.delayed')
+    receiver = bind_task_receiver(exchange: 'example')
+    expect(delayed.fetch(now: child[:created] + 1)).to include(dispatched: 1)
+    expect(Timeout.timeout(5) { receiver.pop }).to include(task_id: child.id)
+    expect(runner.check_subtasks(**options)).to include(created: 0, task_ids: [child.id])
+    expect(receiver).to be_empty
+    expect(integration).to have_received(:evaluate_relationship).once
+    expect(integration).to have_received(:attach_task).with(signal_id: 123, task_id: child.id, runner_class: 'Example::Target', function: 'consume').twice
+  end
+
+  it 'expires the stored deadline before attaching or delivering a delayed signal' do
+    fixture[:relationship].update(delay: 60)
+    result = runner.check_subtasks(**options, deadline_at: (Time.now + 10).iso8601)
+    child = Legion::Data::Model::Task[result[:task_ids].first]
+    expect(delayed.fetch(now: child[:created] + 60)).to include(expired: 1, dispatched: 0)
+    expect(child.refresh[:status]).to eq('task.expired')
+    expect(integration).not_to have_received(:attach_task)
+  end
+end
