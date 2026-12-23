@@ -24,6 +24,7 @@ module Legion
             end
             results = opts.fetch(:result) { opts.fetch(:results, opts.fetch(:args, {})) }
             results = [results] unless results.is_a?(Array)
+            opts[:original_args] ||= opts.fetch(:function_args, opts.fetch(:args, {}))
             depth = tasker_child_depth(parent: parent, context: opts, count: relationships.length * results.length)
 
             children = relationships.flat_map do |relationship|
@@ -63,7 +64,7 @@ module Legion
             return tasker_deliver_child(task: existing, created: false) if existing
 
             delay = tasker_delay_seconds(delay: relationship[:delay])
-            evaluation = tasker_evaluate_synapse(relationship: relationship, payload: result)
+            evaluation = tasker_evaluate_synapse(relationship: relationship, payload: result, evaluation_key: key, original_args: context[:original_args])
             if evaluation[:wrapped]
               return unless evaluation[:allowed]
 
@@ -88,18 +89,20 @@ module Legion
             tasker_deliver_child(**child) if child
           end
 
-          def tasker_evaluate_synapse(relationship:, payload:)
+          def tasker_evaluate_synapse(relationship:, payload:, evaluation_key:, original_args:)
             # Synapse is an optional extension. Unwrapped relationships use the ordinary stages.
             return { wrapped: false } unless defined?(Legion::Extensions::Synapse::Integration)
 
-            Legion::Extensions::Synapse::Integration.evaluate_relationship(relationship_id: relationship[:relationship_id], payload: payload)
+            Legion::Extensions::Synapse::Integration.evaluate_relationship(
+              relationship_id: relationship[:relationship_id], payload: payload, evaluation_key: evaluation_key, original_args: original_args
+            )
           end
 
           def tasker_child_envelope(relationship:, parent:, trigger:, result:, depth:, context:)
             metadata = context.slice(*Legion::Transport::Task::Protocol::METADATA_FIELDS).except(:task_id, :message_id)
             envelope = metadata.merge(relationship.slice(:relationship_id, :chain_id, :function_id, :function, :runner_class, :runner_id,
                                                          :runner_routing_key, :debug, :conditions, :transformation, :engine, :schema, :engine_options).compact)
-            original = context.fetch(:original_args) { context.fetch(:function_args, context.fetch(:args, {})) }
+            original = context[:original_args]
             envelope.merge!(args: result.is_a?(Hash) ? result : context.fetch(:args, original), results: result, function_args: original,
                             parent_id: parent[:id], master_id: parent[:master_id] || context[:master_id] || parent[:id], depth: depth,
                             trigger_runner_id: trigger[:runner_id], trigger_function_id: trigger[:function_id])

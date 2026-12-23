@@ -36,11 +36,13 @@ Load [lex-synapse](https://github.com/LegionIO/lex-synapse) to evaluate explicit
 
 When Synapse returns a signal ID, Tasker stores it on the child, including delayed children. Tasker attaches it to the child ID and target runner and function before delivery. A missing integration blocks publication of a correlated child until the integration is available. The business function receives no internal signal ID. Synapse consumes the destination's completion or failure event.
 
-For a tracked parent, redelivery reuses each existing child by relationship and result index, even after completion. A rejected evaluation creates no child. Redelivery can evaluate a rejected slot again. Untracked polls have no stable parent ID for deduplication.
+Tasker passes the original runner arguments separately from the individual result. For a tracked parent it also passes an `evaluation_key` built from the parent task, relationship and result index. This lets Synapse recognize a repeated evaluation even when the first result was rejected and has no child. Older Synapse versions ignore the key and can record the evaluation again. Tasker reuses existing children even after completion. Untracked polls have no stable parent ID and send a nil key.
 
 ## Runner and actor reference
 
 All public runner methods use keyword arguments and return a Hash. Internal helpers may return other values.
+
+`purge_old` preserves tasks referenced by Scheduler logs or occurrences, even when the Scheduler gem is absent on this worker. These references do not count against the purge limit.
 
 | Runner | Methods | Operation |
 |---|---|---|

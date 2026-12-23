@@ -4,12 +4,14 @@
 
 ### Added
 - Evaluate opted-in Synapse relationships before creating children. Keep accepted signal IDs with delayed work, attach each signal to the target task before publication and leave downstream outcome recording to Synapse (LegionIO/lex-synapse#18).
+- Pass the original runner arguments and a stable evaluation key for each tracked relationship result so Synapse can identify repeats before a child exists.
 
 ### Fixed
 - Restore the published client lookup names, injected model namespace, direct transport require paths and housekeeping `age:` units. Keep `age_seconds:` for callers using seconds.
 - Load the five task subscriptions on the standard actor DSL. Accept untracked poll results, symbol function names and the runner's original arguments. Respect registered routing keys and keep disabled and local-only actions off the broker.
 - Reuse stored children on redelivery, guard concurrent publication and retry failed handoffs with the same task ID and signal. Preserve terminal results when stale status updates arrive.
 - Check for due work before sending confirmed delayed wakeups. Honor stored deadlines, CLI argument-only tasks and historical relationship snapshots.
+- Preserve tasks referenced by schedule logs or occurrences. Apply the purge limit after removing these tasks from consideration.
 - Keep migration numbers 001 and 002. Verify delayed envelopes without rewriting stored tasks and preserve guarded rollback for previously converted records.
 
 ### Changed

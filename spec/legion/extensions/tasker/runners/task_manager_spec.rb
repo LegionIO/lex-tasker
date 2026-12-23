@@ -28,6 +28,25 @@ RSpec.describe Legion::Extensions::Tasker::Runners::TaskManager do
     expect(active.refresh[:status]).to eq('task.running')
   end
 
+  [%i[schedule_logs], %i[schedule_occurrences], %i[schedule_logs schedule_occurrences]].each do |tables|
+    it "excludes #{tables.join(' and ')} references before applying the purge limit" do
+      now = Time.now
+      referenced = tables.map do |table|
+        task = Legion::Data::Model::Task.create(status: 'task.completed', created: now - 7200)
+        rows = Legion::Data::Model::Task.where(id: task.id).select(:id, Sequel[:id].as(:task_id), :status, :created)
+        TASKER_SPEC_DB.create_table(table, as: rows)
+        task.id
+      end
+      eligible = Legion::Data::Model::Task.create(status: 'task.completed', created: now - 5400)
+      later = Legion::Data::Model::Task.create(status: 'task.completed', created: now - 4800)
+
+      expect(runner.purge_old(age_seconds: 3600, limit: 1, now: now)).to include(deleted: 1)
+      expect(Legion::Data::Model::Task[eligible.id]).to be_nil
+      expect(Legion::Data::Model::Task.where(id: referenced).count).to eq(referenced.size)
+      expect(later.refresh[:status]).to eq('task.completed')
+    end
+  end
+
   it 'stores the CLI delay in seconds' do
     result = runner.generate_task_id(function_id: nil, status: 'task.delayed', args: { message: 'later' }, delay: 30)
     expect(Legion::Data::Model::Task[result[:task_id]][:task_delay]).to eq(30)

@@ -10,6 +10,7 @@ RSpec.describe 'Optional synapse relationship integration' do
   let(:delayed) { Legion::Extensions::Tasker::Runners::FetchDelayed }
   let(:fixture) { seed_relationship(conditions: '{"all":[]}', transformation: '{"old":true}', engine: 'erb') }
   let(:options) { completion_options(fixture: fixture) }
+  let(:evaluation_key) { "task:#{fixture[:parent][:id]}:relationship:#{fixture[:relationship].id}:child:0" }
 
   before do
     stub_const('Legion::Extensions::Synapse::Integration', integration)
@@ -19,7 +20,9 @@ RSpec.describe 'Optional synapse relationship integration' do
 
   it 'evaluates before task creation and records signal correlation before direct delivery' do
     receiver = bind_task_receiver(exchange: 'example')
-    expect(integration).to receive(:evaluate_relationship).with(relationship_id: fixture[:relationship].id, payload: { value: 42 }).ordered
+    expect(integration).to receive(:evaluate_relationship).with(
+      relationship_id: fixture[:relationship].id, payload: { value: 42 }, evaluation_key: evaluation_key, original_args: { original: 'input' }
+    ).ordered
     expect(integration).to receive(:attach_task).with(signal_id: 123, task_id: kind_of(Integer), runner_class: 'Example::Target',
                                                       function: 'consume').ordered do |task_id:, **|
       child = Legion::Data::Model::Task[task_id]
@@ -29,7 +32,7 @@ RSpec.describe 'Optional synapse relationship integration' do
     result = runner.check_subtasks(**options)
     message = Timeout.timeout(5) { receiver.pop }
     expect(message).to include(task_id: result[:task_ids].first, args: { mapped: 7 }, results: { mapped: 7 })
-    expect(message.keys).not_to include(:conditions, :transformation, :engine, :synapse_signal_id)
+    expect(message.keys).not_to include(:conditions, :transformation, :engine, :synapse_signal_id, :evaluation_key)
   end
 
   it 'does not create a child for a rejected evaluation' do
@@ -37,6 +40,25 @@ RSpec.describe 'Optional synapse relationship integration' do
     expect(runner.check_subtasks(**options)).to include(subtasks: 0, created: 0)
     expect(Legion::Data::Model::Task.where(parent_id: fixture[:parent][:id])).to be_empty
     expect(integration).not_to have_received(:attach_task)
+  end
+
+  it 'passes distinct, repeatable evaluation keys for identical fanout results and retains the original runner input' do
+    recorded = []
+    allow(integration).to receive(:evaluate_relationship) do |evaluation_key:, original_args:, **|
+      recorded << [evaluation_key, original_args]
+      { wrapped: true, allowed: false }
+    end
+    input = options.merge(original_args: { actual: 'input' }, results: [{ count: 1 }, { count: 1 }])
+    2.times { expect(runner.check_subtasks(**input)).to include(created: 0) }
+    pair = [evaluation_key, evaluation_key.sub(/:0\z/, ':1')]
+    expect(recorded.map(&:first)).to eq(pair * 2)
+    expect(recorded.map(&:last).uniq).to eq([{ actual: 'input' }])
+  end
+
+  it 'keeps independent untracked polls free of a shared evaluation key' do
+    allow(integration).to receive(:evaluate_relationship).and_return(wrapped: true, allowed: false)
+    2.times { runner.check_subtasks(**options.except(:task_id)) }
+    expect(integration).to have_received(:evaluate_relationship).with(hash_including(evaluation_key: nil)).twice
   end
 
   it 'honors a cancellation that arrives during evaluation' do
@@ -74,8 +96,8 @@ RSpec.describe 'Optional synapse relationship integration' do
     input = options
     arrived = Queue.new
     release = Queue.new
-    allow(integration).to receive(:evaluate_relationship) do
-      arrived << true
+    allow(integration).to receive(:evaluate_relationship) do |evaluation_key:, **|
+      arrived << evaluation_key
       signal = release.pop(timeout: 5)
       raise 'concurrent dispatch stalled' unless signal
 
@@ -88,7 +110,7 @@ RSpec.describe 'Optional synapse relationship integration' do
         end
       end
     end
-    2.times { expect(arrived.pop(timeout: 5)).to be(true) }
+    2.times { expect(arrived.pop(timeout: 5)).to eq(evaluation_key) }
     release << 123 << 124
     replies = workers.map(&:value)
     expect(replies.sum { |reply| reply[:created] }).to eq(1)
