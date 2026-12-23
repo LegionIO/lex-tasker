@@ -36,7 +36,9 @@ The periodic wakeup and delayed fetch share a database query for eligible tasks.
 
 Load [lex-synapse](https://github.com/LegionIO/lex-synapse) to evaluate explicitly wrapped relationships before creating their child tasks. An accepted evaluation supplies the child arguments directly and skips the ordinary condition and transformation stages. Synapse output must be a Hash.
 
-When Synapse returns a signal ID, Tasker stores it on the child, including delayed children. Tasker attaches it to the child ID and target runner and function before delivery. A missing integration blocks publication of a correlated child until the integration is available. The business function receives no internal signal ID. Synapse consumes the destination's completion or failure event.
+When Synapse returns a signal ID, Tasker stores it on the child. For a delayed child, the same database transaction records the task ID, target runner and function on the signal. This allows Synapse to reconcile a cancellation, expiry or blocked destination even if the child was never published. If the attachment fails, Tasker rolls back the delayed insert.
+
+Tasker verifies the attachment before each delivery attempt. A missing integration blocks publication of a correlated child until the integration is available. The business function receives no internal signal ID. Synapse consumes the destination's completion or failure event.
 
 Tasker passes the original runner arguments separately from the individual result. For a tracked parent it also passes an `evaluation_key` built from the parent task, relationship and result index. This lets Synapse recognize a repeated evaluation even when the first result was rejected and has no child. Older Synapse versions ignore the key and can record the evaluation again. Tasker reuses existing children even after completion. Untracked polls have no stable parent ID and send a nil key.
 

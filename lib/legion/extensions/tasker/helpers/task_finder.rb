@@ -167,14 +167,18 @@ module Legion
               options = options.except(:transformation)
             end
             klass = type == :dynamic ? Legion::Transport::Messages::Dynamic : Legion::Transport::Messages::SubTask
-            signal_id = options[:synapse_signal_id]
-            if signal_id
-              raise 'synapse integration unavailable for correlated dispatch' unless defined?(Legion::Extensions::Synapse::Integration)
-
-              Legion::Extensions::Synapse::Integration.attach_task(signal_id: signal_id, task_id: options.fetch(:task_id),
-                                                                   runner_class: options.fetch(:runner_class), function: options.fetch(:function))
-            end
+            tasker_attach_synapse(options: options, task_id: options.fetch(:task_id))
             klass.new(**options.except(:synapse_signal_id)).publish!
+          end
+
+          def tasker_attach_synapse(options:, task_id:)
+            signal_id = options[:synapse_signal_id]
+            return unless signal_id
+            raise 'synapse integration unavailable for correlated dispatch' unless defined?(Legion::Extensions::Synapse::Integration)
+
+            Legion::Extensions::Synapse::Integration.attach_task(
+              signal_id: signal_id, task_id: task_id, runner_class: options.fetch(:runner_class), function: options.fetch(:function)
+            )
           end
         end
       end

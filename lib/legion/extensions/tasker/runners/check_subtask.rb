@@ -85,7 +85,7 @@ module Legion
               status: task_status(name: :delayed), task_delay: delay.ceil,
               payload: json_dump({ message_type: stage[:message_type], options: envelope }), function_args: json_dump(envelope[:args])
             }
-            child = tasker_store_child(key: key, values: values)
+            child = tasker_store_child(key: key, values: values, envelope: envelope)
             tasker_deliver_child(**child) if child
           end
 
@@ -118,22 +118,29 @@ module Legion
             child&.values
           end
 
-          def tasker_store_child(key:, values:)
+          def tasker_store_child(key:, values:, envelope:)
             model = Legion::Data::Model::Task
-            return { created: true, task: model.create(values).values } unless key
+            delayed_signal = values[:task_delay].positive? && envelope[:synapse_signal_id]
+            return { created: true, task: model.create(values).values } unless key || delayed_signal
 
-            # Data's idempotency index is non-unique. Serialize just the child check and insert.
+            # Evaluate before this transaction and publish after it. A cancelled
+            # delayed task can be reconciled only if the signal already names it.
             options = model.db.database_type == :sqlite ? { mode: :immediate } : {}
-            model.db.transaction(**options) do
-              parent = model.where(id: values[:parent_id]).for_update.first
-              raise ArgumentError, 'subtask parent does not exist' unless parent
-              next if tasker_blocked_status(task: parent.values)
+            model.db.transaction(savepoint: true, **options) do
+              if key
+                parent = model.where(id: values[:parent_id]).for_update.first
+                raise ArgumentError, 'subtask parent does not exist' unless parent
+                next if tasker_blocked_status(task: parent.values)
 
-              existing = tasker_existing_child(key: key)
-              next { created: false, task: existing } if existing
+                existing = tasker_existing_child(key: key)
+                next { created: false, task: existing } if existing
 
-              values[:idempotency_key] = model.idempotency_key_for(key)
-              { created: true, task: model.create(values).values }
+                values[:idempotency_key] = model.idempotency_key_for(key)
+              end
+
+              task = model.create(values)
+              tasker_attach_synapse(options: envelope, task_id: task.id) if delayed_signal
+              { created: true, task: task.values }
             end
           end
 
