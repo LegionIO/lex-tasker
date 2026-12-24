@@ -41,6 +41,8 @@ Tasker checks for cancellation and unsuccessful terminal states before evaluatin
 
 ### Workers without database access
 
+A `TaskUpdate` for `task.running` checks the supplied tenant, token and attempt against the stored task. A concurrent change to the tenant, function or execution identity prevents the write. Older messages without extra scope continue to work on unclaimed tasks.
+
 A worker can finish a tracked task by sending `TaskUpdate` on `task.update` with a `runner_outcome` object. The object carries the registered `runner_class` and `function` strings, a `gaia_private` boolean and an optional `attempt_id`. The existing top-level `tenant_id` and `token` identify the tenant and execution when applicable.
 
 Tasker checks the identity against the stored task before writing. Only the delivery that changes the row can emit an outcome. After commit the host receives `task.completed`, `task.skipped`, `task.cancelled` or `task.failed` with the actual stored status. A rolled-back change emits nothing. The event is process-local and carries no arguments or results. Ordinary status updates keep their previous behavior.
@@ -80,7 +82,7 @@ If the receiving worker lacks Synapse 0.4.44 support, a valid check raises
 consumers must support the route before enabling it. Repeated failures can
 exhaust the broker's retries and send the original check to dead lettering.
 
-Use GitHub 0.3.10+, Eval 0.3.16+, Scheduler 0.4.2+ and Synapse 0.4.44+ for
+Use GitHub 0.3.11+, Eval 0.3.16+, Scheduler 0.4.3+ and Synapse 0.4.44+ for
 this workflow. Enable the source and evaluator in the host configuration,
 then inspect `legionio workflow github-eval --enable --dry-run` before
 activating. `--history` reports poll and evaluation jobs separately.

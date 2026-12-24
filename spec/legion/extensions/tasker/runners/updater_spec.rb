@@ -20,6 +20,45 @@ RSpec.describe Legion::Extensions::Tasker::Runners::Updater do
     expect(task.refresh[:status]).to eq('task.running')
   end
 
+  it 'requires a supplied running scope to match the task even when the old schema has no attempt or token' do
+    task = Legion::Data::Model::Task.create(status: 'task.queued', tenant_id: 'scope')
+    fields = { task_id: task.id, status: 'task.running' }
+    expect(runner.update_status(**fields, tenant_id: 'other')).to include(changed: false, reason: :tenant_mismatch)
+    expect(runner.update_status(**fields, tenant_id: nil)).to include(changed: false, reason: :tenant_mismatch)
+    expect(runner.update_status(**fields, token: 'foreign')).to include(changed: false, reason: :token_mismatch)
+    expect(runner.update_status(**fields, attempt_id: 'foreign')).to include(changed: false, reason: :attempt_mismatch)
+    expect(task.refresh.status).to eq('task.queued')
+    expect(runner.update_status(**fields)).to include(success: true, changed: true)
+    expect(task.refresh.status).to eq('task.running')
+  end
+
+  it 'checks a running TaskUpdate from the wire against the active token, tenant and attempt' do
+    TASKER_SPEC_DB.alter_table(:tasks) do
+      add_column :execution_token, String
+      add_column :attempt_id, Integer
+    end
+    task = Legion::Data::Model::Task.create(status: 'task.queued', tenant_id: 'one')
+    Legion::Data::Model::Task.where(id: task.id).update(execution_token: 'claim', attempt_id: 8)
+    message = Legion::Transport::Messages::TaskUpdate.new(task_id: task.id, status: 'task.running', tenant_id: 'one', token: 'claim', attempt_id: '8')
+    fields = Legion::JSON.load(Legion::JSON.dump(message.message))
+    expect(runner.update_status(**fields, token: 'other')).to include(changed: false, reason: :token_mismatch)
+    expect(runner.update_status(**fields, tenant_id: 'other')).to include(changed: false, reason: :tenant_mismatch)
+    expect(runner.update_status(**fields, attempt_id: 7)).to include(changed: false, reason: :attempt_mismatch)
+    expect(task.refresh.status).to eq('task.queued')
+    expect(runner.update_status(**fields)).to include(success: true, changed: true)
+    expect(task.refresh.status).to eq('task.running')
+  end
+
+  it 'does not mark a reassigned task as running after scope validation' do
+    task = Legion::Data::Model::Task.create(status: 'task.queued', tenant_id: 'one')
+    allow(runner).to receive(:tasker_update_values).and_wrap_original do |original, **fields|
+      Legion::Data::Model::Task.where(id: task.id).update(tenant_id: 'two')
+      original.call(**fields)
+    end
+    expect(runner.update_status(task_id: task.id, tenant_id: 'one', status: 'task.running')).to include(changed: false)
+    expect(task.refresh.values).to include(status: 'task.queued', tenant_id: 'two')
+  end
+
   it 'updates the requested task status and serializes its result' do
     task = Legion::Data::Model::Task.create(status: 'task.running')
     other = Legion::Data::Model::Task.create(status: 'task.queued')

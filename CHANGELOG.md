@@ -3,6 +3,7 @@
 ## [0.4.3] - 2026-12-24
 
 ### Fixed
+- Check supplied tenant, execution token and attempt on `task.running` updates. Guard the write against concurrent changes to execution identity.
 - Return an eligible collector receipt to the subscription's bounded retry path when the worker lacks Synapse technical evaluation support. A replay uses the original event and task.
 - Reserve each immediate technical evaluation and attach its signal atomically before publishing. This keeps older delayed workers from taking an uncorrelated task.
 - Recover missing or unpublished evaluations from completed Scheduler occurrences on the existing delayed wakeup. Bound recovery by tenant, activation, schedule version, age and batch size. Keep queued and completed deliveries intact.

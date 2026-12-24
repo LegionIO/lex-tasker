@@ -19,7 +19,10 @@ module Legion
             if task_terminal_status?(status: current) || (expected_status && expected_status != current)
               return { success: true, changed: false, task_id: task_id, task: task.values }
             end
-            return { success: false, changed: false, task_id: task_id, reason: :token_mismatch } if task[:execution_token] && task[:execution_token] != token
+
+            running = status == task_status(name: :running)
+            mismatch = tasker_update_mismatch(task: task, token: token, options: opts, running: running)
+            return { success: false, changed: false, task_id: task_id, reason: mismatch } if mismatch
 
             if opts.key?(:runner_outcome)
               event = tasker_verified_outcome(task: task, status: status, token: token, options: opts)
@@ -31,7 +34,7 @@ module Legion
             return { success: true, changed: false, task_id: task_id } if values.empty?
 
             selected = task.values.slice(:id, :status, :cancelled_at, :execution_token)
-            selected.merge!(task.values.slice(:function_id, :tenant_id, :attempt_id)) if event
+            selected.merge!(task.values.slice(:function_id, :tenant_id, :attempt_id)) if event || running
             changed = Legion::Data::Model::Task.where(selected).update(values).positive?
             stored = task.refresh.values
             tasker_report_outcome(event: event, stored: stored, expected: selected.merge(values.slice(:status, :cancelled_at))) if changed && event
@@ -39,6 +42,19 @@ module Legion
           end
 
           private
+
+          def tasker_update_mismatch(task:, token:, options:, running:)
+            return :token_mismatch if task[:execution_token] && task[:execution_token] != token
+            return unless running
+
+            # Older senders can omit scope on an unclaimed task. A worker
+            # marking a task running must match every field it does supply.
+            return :token_mismatch if token != task[:execution_token]
+            return :tenant_mismatch if options.key?(:tenant_id) && options[:tenant_id] != task[:tenant_id]
+            return :attempt_mismatch if options.key?(:attempt_id) && options[:attempt_id].to_s != task[:attempt_id].to_s
+
+            nil
+          end
 
           def tasker_verified_outcome(task:, status:, token:, options:)
             receipt = options[:runner_outcome]
