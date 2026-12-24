@@ -6,6 +6,32 @@ require 'legion/extensions/tasker/runners/task_manager'
 RSpec.describe Legion::Extensions::Tasker::Runners::TaskManager do
   subject(:runner) { described_class }
 
+  it 'keeps task persistence callable by the subscription without registering another job' do
+    registered = runner.public_instance_methods(false) | runner.methods(false)
+    expect(registered).to include(:purge_old, :expire_queued)
+    expect(registered).not_to include(:generate_task_id)
+    expect(runner.instance_methods(false)).not_to include(:generate_task_id)
+    expect(runner.method(:generate_task_id).owner).to be(Legion::Extensions::Tasker::Helpers::TaskPersistence)
+    receipt = runner.generate_task_id(function_id: nil, args: '{"fixture":true}', delay: 0.25)
+    row = Legion::Data::Model::Task[receipt.fetch(:task_id)]
+    expect(row.values).to include(task_delay: 1, function_args: '{"fixture":true}')
+  end
+
+  it 'preserves serialized inputs for an including caller after the host adds its own task helper' do
+    host = Module.new do
+      def generate_task_id(**)
+        raise 'unexpected host helper'
+      end
+    end
+    manager = runner.dup
+    manager.include(host)
+    client = Class.new { include manager }.new
+    payload = Legion::JSON.dump({ fixture: true })
+    receipt = client.generate_task_id(function_id: nil, task_delay: 2, payload: payload, args: payload)
+    row = Legion::Data::Model::Task[receipt.fetch(:task_id)]
+    expect(row.values).to include(task_delay: 2, payload: payload, function_args: payload)
+  end
+
   it 'retains the original age units in days for purging and hours for queued expiry' do
     now = Time.now
     old = Legion::Data::Model::Task.create(created: now - (3 * 86_400), status: 'task.completed')

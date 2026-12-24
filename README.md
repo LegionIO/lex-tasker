@@ -8,7 +8,7 @@ Task persistence and routing for [LegionIO](https://github.com/LegionIO/LegionIO
 gem install lex-tasker
 ```
 
-Version 0.4.7 requires `legion-settings >= 1.4.5`, `legion-data >= 1.11.0`, and released `legion-transport >= 1.4.32`. Actor mode requires Core to propagate persistence errors. Run Data migrations before starting Tasker. The framework discovers the extension's runners, queues, and actors automatically. The standalone lookup client does not require Core.
+Version 0.4.8 requires `legion-settings >= 1.4.5`, `legion-data >= 1.11.0`, and released `legion-transport >= 1.4.32`. Actor mode requires Core to propagate persistence errors. Run Data migrations before starting Tasker. The framework discovers the extension's runners, queues, and actors automatically. The standalone lookup client does not require Core.
 
 `LEGION_MODE=lite` uses in-process transport; Tasker still requires a real database. Lite mode is useful for integration tests but does not make the in-process broker durable.
 
@@ -203,11 +203,12 @@ All public runner methods use keyword arguments and return a Hash. Internal help
 | `CheckSubtask` | `check_subtasks(runner_class:, function:, task_id: nil, **context)` | Create and publish relationship children; return counts and task IDs |
 | `FetchDelayed` | `fetch(now: Time.now)`, `push` | Publish due tasks or a poll wakeup; return dispatched/cancelled/expired counts |
 | `Updater` | `update_status(task_id:, **values)` | Update one row's status, JSON fields, or cancellation; return success/changed/task_id and updated values |
-| `TaskManager` | `generate_task_id(function_id:, status: 'task.queued', **values)` | Create one task; return its values, success, and task_id |
 | `TaskManager` | `expire_queued(age_seconds: nil, limit: nil)`, `purge_old(age_seconds: nil, limit: nil, status: nil)` | Expire stale queued work or purge aged terminal tasks |
 | `Log` | `add_log`, `delete_log`, `delete_task_logs`, `delete_node_logs`, `delete_all` | Task log persistence and deletion |
 
 `FetchDelayedPush` sends a confirmed wakeup when delayed work is due. `FetchDelayed` consumes it. Internal actors bypass the generic business runner so persistence and orchestration cannot prematurely complete the eventual target task. Configure housekeeping cadence through your deployment's scheduler.
+
+The task-manager subscription calls `generate_task_id(function_id:, status: 'task.queued', **values)` as a persistence helper. It creates one task and returns its fields with `success` and `task_id`. Only the housekeeping operations appear in the TaskManager runner catalog.
 
 `purge_old(age:)` accepts days and `expire_queued(age:)` accepts hours. `age_seconds:` takes precedence when present. A wildcard purge still excludes active work. `generate_task_id` maps `delay:` to `task_delay` in seconds. It accepts `args` and `payload` and stores them in `function_args` and `payload`, preserving already serialized strings. `update_status` accepts `status`, `function_args`, `payload`, `results`, and `cancelled_at`. JSON fields may be Ruby values or already serialized strings. An update of a missing task returns `success: false`; an update with no supported fields returns `changed: false`. Updater writes are ordinary model operations, not execution-ownership transitions. Queued expiry changes only rows whose selected status and cancellation state are still current.
 

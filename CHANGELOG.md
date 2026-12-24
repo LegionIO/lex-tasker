@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.4.8] - 2026-12-24
+
+### Fixed
+- Keep `generate_task_id` available to the TaskManager subscription and Ruby callers without registering it as a new runner function, HTTP route or tool. Preserve stored JSON and delay handling.
+
 ## [0.4.7] - 2026-12-24
 
 ### Fixed

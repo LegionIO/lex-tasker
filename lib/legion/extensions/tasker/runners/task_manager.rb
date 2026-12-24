@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'legion/extensions/tasker/helpers/task_finder'
+require 'legion/extensions/tasker/helpers/task_persistence'
 
 module Legion
   module Extensions
@@ -8,18 +9,11 @@ module Legion
       module Runners
         module TaskManager
           extend self # -- Runner module methods need the included helpers.
+          # The host includes a general task helper after loading this runner.
+          # Keep the persistence contract for both module and instance callers.
+          prepend Legion::Extensions::Tasker::Helpers::TaskPersistence
 
           include Legion::Extensions::Tasker::Helpers::TaskFinder
-
-          def generate_task_id(function_id:, status: task_status(name: :queued), **opts)
-            values = opts.slice(:master_id, :parent_id, :relationship_id, :task_delay, :depth, :cancelled_at)
-                         .merge(function_id: function_id, status: status)
-            values[:task_delay] = tasker_delay_seconds(delay: opts.fetch(:task_delay, opts[:delay])).ceil if opts.key?(:delay) || opts.key?(:task_delay)
-            values[:payload] = opts[:payload].is_a?(String) ? opts[:payload] : json_dump(opts[:payload]) if opts.key?(:payload)
-            values[:function_args] = opts[:args].is_a?(String) ? opts[:args] : json_dump(opts[:args]) if opts.key?(:args)
-            task = Legion::Data::Model::Task.create(values)
-            { **task.values, success: true, task_id: task.id }
-          end
 
           def purge_old(age: nil, age_seconds: nil, limit: nil, status: task_status(name: :completed), now: Time.now, **)
             policy = settings.fetch(:housekeeping)
