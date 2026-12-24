@@ -8,7 +8,7 @@ Task persistence and routing for [LegionIO](https://github.com/LegionIO/LegionIO
 gem install lex-tasker
 ```
 
-Version 0.4.4 requires `legion-settings >= 1.4.5`, `legion-data >= 1.11.0`, and released `legion-transport >= 1.4.32`. Actor mode requires Core to propagate persistence errors. Run Data migrations before starting Tasker. The framework discovers the extension's runners, queues, and actors automatically. The standalone lookup client does not require Core.
+Version 0.4.7 requires `legion-settings >= 1.4.5`, `legion-data >= 1.11.0`, and released `legion-transport >= 1.4.32`. Actor mode requires Core to propagate persistence errors. Run Data migrations before starting Tasker. The framework discovers the extension's runners, queues, and actors automatically. The standalone lookup client does not require Core.
 
 `LEGION_MODE=lite` uses in-process transport; Tasker still requires a real database. Lite mode is useful for integration tests but does not make the in-process broker durable.
 
@@ -25,7 +25,7 @@ Before rolling back, stop workers and back up the database. A rollback can resto
 1. `check_subtasks` accepts the host's `result` and `original_args` alongside the existing `results` and `function_args` forms. Polls and untracked calls may omit `task_id`. A supplied ID must refer to a persisted parent.
 2. Tasker selects active relationships that permit the chain. It skips disabled and local-only actions and checks the depth and fanout limits before creating children.
 3. Each relationship and result has its own destination, original arguments and lineage. Ordinary relationships run conditions before transformations. A destination with neither stage receives its arguments directly. The registered runner routing key takes precedence over the legacy exchange and queue prefix.
-4. Ordinary children start as delayed Task rows with a stored `{ message_type:, options: }` envelope. An immediate child uses a zero delay. The technical evaluation below reserves its immediate child in `task.dispatching`. Each delivery must claim the pending row before calling `publish!`, so competing workers cannot publish the same pending task twice.
+4. Ordinary children start as delayed Task rows with a stored `{ message_type:, options: }` envelope. An immediate child uses a zero delay. Technical evaluations and workflow reviews reserve immediate children in `task.dispatching`. Each delivery must claim the pending row before calling `publish!`, so competing workers cannot publish the same pending task twice.
 5. Tasker propagates attachment and publication errors. Ordinary deliveries return to their previous pending status if the destination has not advanced. [Technical evaluations](#independent-technical-evaluations) keep their claim when delivery is uncertain. A stale update cannot rewind a completed task.
 
 The database and broker operate independently. A crash between the status update and broker acceptance can leave a task queued. Handlers that perform external effects still need idempotency.
@@ -127,7 +127,7 @@ no host registry.
 
 ### Opt-in GAIA workflow review
 
-Install Tasker 0.4.6 or later and Synapse 0.4.43 or later on all workers
+Install Tasker 0.4.7 or later and Synapse 0.4.43 or later on all workers
 that process this relationship. The host and Executive must support saving
 the declared `success` and `status` outputs of `Goals#advance`.
 Use the host’s `legionio workflow gaia-review --status` and
@@ -153,12 +153,22 @@ Synapse validates the enrolled relationship and returns a correlated signal.
 Tasker sends `{ status: 'ready' }` to `GaiaReport#review_workflow` with the
 task lineage. Original arguments, prompts, drafts and other result fields
 stay out of the review. An unavailable or unwrapped Synapse cannot fall back
-to ordinary dispatch for this type. A definite rejection retains the child
-for Tasker’s normal delayed worker. An uncertain publication stays queued.
-Before retrying, Tasker checks the parent receipt, tenant and active
-relationship again. A stale review becomes
-`task.blocked`. A confirmed child supplies a report, and an empty history
-yields no measurements.
+to ordinary dispatch for this type.
+
+Tasker commits the immediate child as `task.dispatching` and attaches its
+signal in the same transaction. This keeps older delayed workers from
+rebuilding a message without its arguments. A crash before the claim or a
+definite rejection leaves the same reservation for the owning tenant's
+delayed worker. A repeated completion can claim that reservation too.
+Only one worker can advance it to `task.queued`. An uncertain publication
+stays queued.
+
+Before sending, Tasker checks the parent receipt, tenant, activation,
+registered destination and original signal. A stale review becomes
+`task.blocked`. Remote completion updates must include the host's matching
+`runner_outcome` receipt. A bare completion cannot establish that a review
+ran. A completed report may legitimately contain no measurements. Upgrade
+all writers because older hosts that write directly to Data bypass Tasker.
 
 ### Recovering a missing review
 

@@ -24,7 +24,7 @@ module Legion
             mismatch = tasker_update_mismatch(task: task, token: token, options: opts, running: running)
             return { success: false, changed: false, task_id: task_id, reason: mismatch } if mismatch
 
-            if opts.key?(:runner_outcome)
+            if tasker_receipt_required?(task: task, status: status, options: opts)
               event = tasker_verified_outcome(task: task, status: status, token: token, options: opts)
               return { success: false, changed: false, task_id: task_id, reason: :outcome_mismatch } unless event
 
@@ -33,7 +33,7 @@ module Legion
             values = tasker_update_values(task: task, status: status, options: opts)
             return { success: true, changed: false, task_id: task_id } if values.empty?
 
-            selected = task.values.slice(:id, :status, :cancelled_at, :execution_token)
+            selected = task.values.slice(:id, :status, :cancelled_at, :execution_token, :relationship_id)
             selected.merge!(task.values.slice(:function_id, :tenant_id, :attempt_id)) if event || running
             changed = Legion::Data::Model::Task.where(selected).update(values).positive?
             stored = task.refresh.values
@@ -54,6 +54,15 @@ module Legion
             return :attempt_mismatch if options.key?(:attempt_id) && options[:attempt_id].to_s != task[:attempt_id].to_s
 
             nil
+          end
+
+          def tasker_receipt_required?(task:, status:, options:)
+            return true if options.key?(:runner_outcome)
+            return false unless status == task_status(name: :completed) && task[:relationship_id]
+            return false if task[:cancelled_at] || options[:cancelled_at]
+
+            # Older hosts can report a skipped review as a bare completion.
+            task.relationship&.[](:relationship_type) == 'synapse_review'
           end
 
           def tasker_verified_outcome(task:, status:, token:, options:)

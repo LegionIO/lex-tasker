@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.7] - 2026-12-24
+
+### Fixed
+- Reserve immediate GAIA reviews and attach the signal before publishing. Older delayed workers can no longer send the same task without its ready status or parent.
+- Let the owning worker resume a confirmed unsent review after checking the original receipt, activation, destination and signal. Keep uncertain publications queued and preserve unrelated delayed jobs.
+- Require a matching runner outcome before a remote completion can finalize a workflow review. A bare completion from an older worker cannot turn a skipped review into a success.
+
 ## [0.4.6] - 2026-12-24
 
 ### Fixed

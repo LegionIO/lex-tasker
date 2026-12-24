@@ -1,15 +1,56 @@
 # frozen_string_literal: true
 
+require 'digest/sha2'
+
 module Legion
   module Extensions
     module Tasker
       module Helpers
-        # A recovered review is bound to one activation and one registered
+        # A workflow review is bound to one activation and one registered
         # destination. Never infer an alternate route from a stale envelope.
         module ReviewRoute
           private
 
-          def review_route
+          def admitted_review_signal?(signal:, parent_id:)
+            return false unless signal[:success_credit_pending] == true && signal[:passed_attention] == true && signal[:transform_success] == true
+            return false unless signal[:evaluation_result].is_a?(String)
+
+            decision = json_load(signal[:evaluation_result])
+            return false unless decision.is_a?(Hash) && %w[observe filter transform autonomous].include?(decision[:mode])
+
+            digest = Digest::SHA256.hexdigest(json_dump({ status: 'ready' }))
+            decision == { mode: decision[:mode], passed: true, transformed: false, result_digest: digest }
+          rescue Legion::JSON::ParseError => e
+            handle_exception(e, level: :warn, operation: :review_signal, parent_id: parent_id)
+            false
+          end
+
+          def review_type_matches?(type:, dispatch:, task:)
+            return true if type == 'synapse_review'
+            return false if dispatch.key?(:review_recovery) || dispatch.key?(:review_cutoff)
+            return true if type == 'technical_canary' || !task[:relationship_id]
+
+            Legion::Data::Model::Relationship.where(id: task[:relationship_id], relationship_type: 'synapse_review').none?
+          end
+
+          def review_activation(options:)
+            Legion::Extensions::Synapse::Helpers::RelationshipWrapper.review_cutoff(options: options) unless options.nil?
+          end
+
+          def reserved_review?(task:)
+            return false unless task[:parent_id] && task[:relationship_id] && task[:task_delay]&.zero?
+
+            key = "task:#{task[:parent_id]}:relationship:#{task[:relationship_id]}:child:0"
+            return false unless task[:idempotency_key] == Legion::Data::Model::Task.idempotency_key_for(key)
+
+            payload = tasker_stored_payload(task: task)
+            payload.is_a?(Hash) && payload.key?(:review_cutoff) && payload[:options].is_a?(Hash) && payload.key?(:message_type)
+          rescue Legion::JSON::ParseError => e
+            handle_exception(e, level: :warn, operation: :review_reservation, task_id: task[:id])
+            false
+          end
+
+          def review_route(allow_legacy: false)
             return unless review_peer_available?
 
             wrapper = Legion::Extensions::Synapse::Helpers::RelationshipWrapper
@@ -24,9 +65,11 @@ module Legion
             return unless synapse
 
             link = active_review_link(wrapper: wrapper)
-            return unless link
+            return unless link && (allow_legacy || link[:options])
 
-            cutoff = wrapper.review_cutoff(options: link[:options])
+            return if link[:options] && !wrapper.respond_to?(:review_cutoff)
+
+            cutoff = link[:options] ? review_activation(options: link[:options]) : 0
             return unless cutoff.is_a?(Integer) && cutoff >= 0
 
             review_registration(wrapper: wrapper, tenant: tenant, synapse: synapse, link: link, cutoff: cutoff)
@@ -37,7 +80,7 @@ module Legion
             return unless links.one?
 
             link = links.first.values
-            return unless link[:active] && link[:status] == 'active' && link[:relationship_type] == wrapper::REVIEW_TYPE && link[:options]
+            return unless link[:active] && link[:status] == 'active' && link[:relationship_type] == wrapper::REVIEW_TYPE
 
             return if Legion::Data::Model::Relationship.where(link.slice(:trigger_id, :action_id)).exclude(id: link[:id]).any?
 
@@ -63,7 +106,6 @@ module Legion
           def review_peer_available?
             return false unless defined?(Legion::Extensions::Synapse::Helpers::WorkflowReview)
             return false unless defined?(Legion::Extensions::Synapse::Helpers::RelationshipWrapper::REVIEW_SOURCE)
-            return false unless defined?(Legion::Extensions::Synapse::Helpers::RelationshipWrapper.review_cutoff)
             return false unless tasker_synapse_available?
 
             wrapper = Legion::Extensions::Synapse::Helpers::RelationshipWrapper
@@ -92,24 +134,44 @@ module Legion
             prefix && destination[:runner_routing_key] == "#{prefix}.#{destination[:function]}"
           end
 
-          def recovered_review_current?(task:, dispatch:, options:)
+          def review_dispatch_current?(task:, dispatch:, options:)
+            # Earlier optional integrations did not implement the GAIA runner.
+            return true unless dispatch.key?(:review_recovery) || options[:function] == 'review_workflow' ||
+                               defined?(Legion::Extensions::Synapse::Helpers::RelationshipWrapper::REVIEW_TARGET)
+
             raise Legion::Extensions::Tasker::Helpers::TaskFinder::SynapseUnavailable, 'review integration unavailable' unless review_peer_available?
-            return false unless dispatch[:message_type] == Legion::Transport::Task::Protocol::MESSAGE_TYPES.fetch(:dynamic)
-            return false unless task[:master_id] == task[:parent_id] && options[:master_id] == task[:parent_id]
 
-            route = review_route
-            return false unless route && dispatch[:review_recovery] == route.slice(:synapse, :relationship, :cutoff)
-            return false unless route[:tenant] == task[:tenant_id] && route[:relationship] == task[:relationship_id]
-            return false unless route[:trigger][:function_id] == options[:trigger_function_id]
-
-            destination = route[:destination]
-            return false unless destination[:function_id] == task[:function_id] && destination[:runner_routing_key] == options[:routing_key]
-            return false unless destination.values_at(:runner_class, :function) == options.values_at(:runner_class, :function)
+            route = review_route(allow_legacy: !dispatch.key?(:review_recovery))
+            return false unless route && review_lineage_matches?(task: task, dispatch: dispatch, route: route, options: options)
+            return false unless review_target_matches?(task: task, options: options, destination: route[:destination])
 
             key = "task:#{task[:parent_id]}:relationship:#{task[:relationship_id]}:child:0"
-            Legion::Data::Model::Synapse::SynapseSignal.where(id: options[:synapse_signal_id], synapse_id: route[:synapse], evaluation_key: key,
-                                                              task_id: task[:id], downstream_outcome: nil, target_runner_class: options[:runner_class],
-                                                              target_function: options[:function]).any?
+            signal = Legion::Data::Model::Synapse::SynapseSignal.first(id: options[:synapse_signal_id], synapse_id: route[:synapse], evaluation_key: key,
+                                                                       task_id: task[:id], downstream_outcome: nil, target_runner_class: options[:runner_class],
+                                                                       target_function: options[:function])
+            signal && admitted_review_signal?(signal: signal, parent_id: task[:parent_id])
+          end
+
+          def review_lineage_matches?(task:, dispatch:, route:, options:)
+            return false unless dispatch[:message_type] == Legion::Transport::Task::Protocol::MESSAGE_TYPES.fetch(:dynamic)
+            return false if dispatch.key?(:review_recovery) && task[:master_id] != task[:parent_id]
+            return false if dispatch.key?(:review_recovery) && dispatch[:review_recovery] != route.slice(:synapse, :relationship, :cutoff)
+            return false if dispatch.key?(:review_cutoff) && dispatch[:review_cutoff] != review_activation(options: route[:destination][:options])
+            return false unless route[:tenant] == task[:tenant_id] && route[:relationship] == task[:relationship_id]
+
+            route[:trigger][:function_id] == options[:trigger_function_id]
+          end
+
+          def review_target_matches?(task:, options:, destination:)
+            return false unless destination[:function_id] == task[:function_id] && destination[:runner_routing_key] == options[:routing_key]
+            return false unless options[:function_id] == task[:function_id] && options[:runner_id] == destination[:runner_id]
+            return false unless options[:runner_routing_key] == destination[:runner_routing_key]
+            return false unless destination.values_at(:runner_class, :function) == options.values_at(:runner_class, :function)
+
+            task[:function_args].is_a?(String) && json_load(task[:function_args]) == { status: 'ready' }
+          rescue Legion::JSON::ParseError => e
+            handle_exception(e, level: :warn, operation: :review_delivery, task_id: task[:id])
+            false
           end
         end
       end

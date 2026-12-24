@@ -14,6 +14,41 @@ RSpec.describe Legion::Extensions::Tasker::Runners::Updater do
     expect(Legion::JSON.load(task[:results])).to eq(answer: 42)
   end
 
+  it 'keeps an exception and its absent result on replay of a plain completion' do
+    task = Legion::Data::Model::Task.create(status: 'task.exception')
+    update = Legion::Transport::Messages::TaskUpdate.new(task_id: task.id, status: 'task.completed')
+    delivery = Legion::JSON.load(update.encode_message).merge(update.headers.transform_keys(&:to_sym))
+    expect(runner.update_status(**delivery)).to include(success: true, changed: false)
+    expect(task.refresh.values).to include(status: 'task.exception', results: nil)
+  end
+
+  it 'requires an outcome receipt before completing a workflow review, including a zero-measurement review' do
+    route = seed_relationship(relationship_type: 'synapse_review')
+    task = Legion::Data::Model::Task.create(function_id: route[:action].id, parent_id: route[:parent][:id],
+                                            relationship_id: route[:relationship].id, status: 'task.queued')
+    plain = Legion::Transport::Messages::TaskUpdate.new(task_id: task.id, status: 'task.completed')
+    delivery = Legion::JSON.load(plain.encode_message).merge(plain.headers.transform_keys(&:to_sym))
+    expect(runner.update_status(**delivery)).to include(success: false, changed: false, reason: :outcome_mismatch)
+    expect(task.refresh.values).to include(status: 'task.queued', results: nil)
+
+    receipt = { runner_class: 'Example::Target', function: 'consume', gaia_private: false }
+    report = { success: true, measured: false, checks: [], recoveries: [] }
+    expect(runner.update_status(**delivery, runner_outcome: receipt, results: report)).to include(changed: true)
+    expect(task.refresh[:status]).to eq('task.completed')
+    expect(Legion::JSON.load(task[:results])).to eq(report)
+    expect(runner.update_status(**delivery, status: 'task.exception')).to include(changed: false)
+  end
+
+  it 'retains ordinary legacy completions and plain cancellation of a review' do
+    route = seed_relationship
+    ordinary = Legion::Data::Model::Task.create(relationship_id: route[:relationship].id, status: 'task.queued')
+    expect(runner.update_status(task_id: ordinary.id, status: 'task.completed')).to include(changed: true)
+    route[:relationship].update(relationship_type: 'synapse_review')
+    cancelled = Legion::Data::Model::Task.create(relationship_id: route[:relationship].id, status: 'task.queued', cancelled_at: Time.now)
+    expect(runner.update_status(task_id: cancelled.id, status: 'task.completed')).to include(changed: true)
+    expect(cancelled.refresh[:status]).to eq('task.cancelled')
+  end
+
   it 'honors an explicit expected status on the public model' do
     task = Legion::Data::Model::Task.create(status: 'task.running')
     expect(runner.update_status(task_id: task.id, status: 'task.expired', expected_status: 'task.queued')).to include(changed: false)

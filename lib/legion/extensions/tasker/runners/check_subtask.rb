@@ -102,6 +102,8 @@ module Legion
             existing = tasker_existing_child(key: key) if key
             return tasker_reuse_child(task: existing, mismatch: mismatch, type: relationship[:relationship_type]) if existing
 
+            return if tasker_prior_review?(parent: parent, relationship: relationship)
+
             delay = tasker_delay_seconds(delay: relationship[:delay])
             input = tasker_relationship_input(relationship: relationship, parent: parent, result: result, context: context)
             evaluation = tasker_evaluate_synapse(relationship: relationship, evaluation_key: key, input: input, mismatch: mismatch)
@@ -117,10 +119,7 @@ module Legion
             envelope = tasker_child_envelope(relationship: relationship, parent: parent, trigger: trigger, result: result, depth: depth, context: context)
             envelope = envelope.except(:engine, :engine_options) if evaluation[:wrapped]
             envelope[:synapse_signal_id] = evaluation[:signal_id] if evaluation[:wrapped] && evaluation[:signal_id]
-            stage = tasker_stage(envelope: envelope)
-            envelope[:routing_key] = stage[:routing_key]
-            dispatch = { message_type: stage[:message_type], options: envelope }
-            dispatch[:relationship_type] = relationship[:relationship_type] if tasker_measured?(relationship: relationship)
+            dispatch = tasker_child_dispatch(relationship: relationship, envelope: envelope, delay: delay)
             values = {
               relationship_id: relationship[:relationship_id], function_id: relationship[:function_id],
               parent_id: parent[:id], master_id: envelope[:master_id], depth: depth,
@@ -130,6 +129,22 @@ module Legion
             values[:tenant_id] = parent[:tenant_id] if evaluation[:wrapped] && parent[:id]
             child = tasker_store_child(key: key, values: values, envelope: envelope, context: context, type: dispatch[:relationship_type])
             tasker_deliver_child(**child, type: dispatch[:relationship_type]) if child
+          end
+
+          def tasker_prior_review?(parent:, relationship:)
+            return false unless relationship[:relationship_type] == 'synapse_review'
+
+            Legion::Data::Model::Task.where(parent_id: parent[:id], relationship_id: relationship[:relationship_id]).any?
+          end
+
+          def tasker_child_dispatch(relationship:, envelope:, delay:)
+            stage = tasker_stage(envelope: envelope)
+            envelope[:routing_key] = stage[:routing_key]
+            dispatch = { message_type: stage[:message_type], options: envelope }
+            dispatch[:relationship_type] = relationship[:relationship_type] if tasker_measured?(relationship: relationship)
+            # Only a reservation created here can be resumed by the delayed worker.
+            dispatch[:review_cutoff] = review_activation(options: relationship[:options]) if dispatch[:relationship_type] == 'synapse_review' && delay.zero?
+            dispatch
           end
 
           def tasker_relationships(trigger:, parent:, context:)
@@ -163,6 +178,7 @@ module Legion
           # tracked receipt and never takes a slot from unrelated work.
           def tasker_review_ready?(relationship:, parent:, context:)
             return false unless relationship[:allow_new_chains] && relationship[:status] == 'active'
+            return false unless parent[:tenant_id] == Legion::Settings.dig(:data, :tenant_id)
             return false unless context[:required_parent_status] == task_status(name: :completed) && !context[:gaia_private]
             return false unless tasker_parent_receipt?(parent: parent, trigger_id: relationship[:trigger_id], tenant_id: context[:tenant_id],
                                                        expected: { success: true, status: 'ready' })
@@ -262,16 +278,16 @@ module Legion
           end
 
           def tasker_reserve_child(values:, type:, envelope:, delayed_signal:)
-            canary = type == 'technical_canary'
+            reserved = type == 'technical_canary' || (type == 'synapse_review' && values[:task_delay].zero?)
             # A legacy worker can create an unkeyed child for the same
             # event while Synapse is evaluating the original receipt.
-            return if canary && Legion::Data::Model::Task.where(values.slice(:relationship_id, :parent_id)).any?
+            return if reserved && Legion::Data::Model::Task.where(values.slice(:relationship_id, :parent_id)).any?
 
-            # Old delayed workers select every task.delayed row. An immediate
-            # canary must be correlated before another worker can observe it.
-            values[:status] = task_status(name: :dispatching) if canary
+            # Old workers select every task.delayed row and rebuild the
+            # publication without the saved arguments or task lineage.
+            values[:status] = task_status(name: :dispatching) if reserved
             task = Legion::Data::Model::Task.create(values)
-            tasker_attach_synapse(options: envelope, task_id: task.id) if delayed_signal || canary
+            tasker_attach_synapse(options: envelope, task_id: task.id) if delayed_signal || reserved
             { created: true, task: task.values }
           end
 
@@ -284,7 +300,9 @@ module Legion
           end
 
           def tasker_deliver_child(task:, created:, type:)
-            reserved = type == 'technical_canary' && task[:status] == task_status(name: :dispatching)
+            reserved = %w[technical_canary synapse_review].include?(type) && task[:status] == task_status(name: :dispatching)
+            return if reserved && type == 'synapse_review' && !reserved_review?(task: task)
+
             if (reserved || task[:status] == task_status(name: :delayed)) && task[:task_delay]&.zero?
               tasker_deliver(task: task, dispatch: tasker_dispatch_from_task(task: task), attached: created && reserved)
             end

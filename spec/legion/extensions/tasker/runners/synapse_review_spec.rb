@@ -18,6 +18,10 @@ RSpec.describe Legion::Extensions::Tasker::Runners::CheckSubtask, 'technical rev
                        result: receipt, original_args: { operation_id: 'local operation', text: 'owner text' })
   end
 
+  around do |example|
+    Legion::Settings.with_overlay(data: { tenant_id: 'tenant' }) { example.run }
+  end
+
   before do
     parent.update(tenant_id: 'tenant', results: Legion::JSON.dump({ success: true, status: 'ready' }))
     fixture[:trigger].update(remote_invocable: false)
@@ -116,7 +120,7 @@ RSpec.describe Legion::Extensions::Tasker::Runners::CheckSubtask, 'technical rev
       @tasker_queues.first.bind('example', routing_key: '#')
       worker = Legion::Extensions::Tasker::Runners::FetchDelayed
       2.times { expect { worker.fetch(now: child.created + 1) }.to raise_error(RuntimeError, /activation check unavailable/) }
-      expect(child.refresh.status).to eq('task.delayed')
+      expect(child.refresh.status).to eq('task.dispatching')
       expect(cli.refresh.status).to eq('task.queued')
       expect(receiver.pop(timeout: 2)).to include(task_id: cli.id, args: { job: 'cli' })
       expect(receiver).to be_empty
@@ -151,7 +155,9 @@ RSpec.describe Legion::Extensions::Tasker::Runners::CheckSubtask, 'technical rev
     parent.update(tenant_id: nil)
     expect(described_class.check_subtasks(**options)).to include(created: 0)
     expect(integration).not_to have_received(:evaluate_relationship)
-    expect(described_class.check_subtasks(**options.except(:tenant_id))).to include(created: 1)
+    Legion::Settings.with_overlay(data: { tenant_id: nil }) do
+      expect(described_class.check_subtasks(**options.except(:tenant_id))).to include(created: 1)
+    end
     expect(Legion::Data::Model::Task.first(parent_id: parent.id)[:tenant_id]).to be_nil
   end
 
@@ -201,7 +207,7 @@ RSpec.describe Legion::Extensions::Tasker::Runners::CheckSubtask, 'technical rev
     @tasker_queues.first.unbind('example', routing_key: '#')
     expect { described_class.check_subtasks(**options) }.to raise_error(Legion::Transport::PublishRejected)
     child = Legion::Data::Model::Task.first(parent_id: parent.id)
-    expect(child.values).to include(status: 'task.delayed', task_delay: 0, tenant_id: 'tenant')
+    expect(child.values).to include(status: 'task.dispatching', task_delay: 0, tenant_id: 'tenant')
     expect(integration).to have_received(:attach_task).once
     expect(receiver).to be_empty
     @tasker_queues.first.bind('example', routing_key: '#')

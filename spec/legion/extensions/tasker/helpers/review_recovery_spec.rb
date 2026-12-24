@@ -78,10 +78,17 @@ RSpec.describe Legion::Extensions::Tasker::Helpers::TechnicalRecovery, 'workflow
     tasks.create({ function_id: source.id, status: 'task.completed', results: Legion::JSON.dump(ready), created: now - age }.merge(options))
   end
 
-  def rejected_delivery
+  def direct_check(source_task)
+    Legion::Extensions::Tasker::Runners::CheckSubtask.check_subtasks(
+      runner_class: wrapper::REVIEW_SOURCE, function: 'advance', task_id: source_task.id,
+      required_parent_status: 'task.completed', result: ready, tenant_id: source_task[:tenant_id]
+    )
+  end
+
+  def rejected_delivery(direct: false)
     source_task = parent
     @tasker_queues.first.unbind('lex.synapse', routing_key: '#')
-    expect { worker.poll(now: now) }.to raise_error(Legion::Transport::PublishRejected)
+    expect { direct ? direct_check(source_task) : worker.poll(now: now) }.to raise_error(Legion::Transport::PublishRejected)
     @tasker_queues.first.bind('lex.synapse', routing_key: '#')
     tasks.first(parent_id: source_task.id)
   end
@@ -96,7 +103,7 @@ RSpec.describe Legion::Extensions::Tasker::Helpers::TechnicalRecovery, 'workflow
     expect(signals.first.values).to include(task_id: child.id, downstream_outcome: nil, success_credit_pending: true)
     body = receiver.pop(timeout: 1)
     expect(body).to include(parent_id: source_task.id, master_id: source_task.id, task_id: child.id, args: { status: 'ready' })
-    expect(body.keys & %i[review_recovery original_args function_args synapse_signal_id]).to be_empty
+    expect(body.keys & %i[review_recovery review_cutoff original_args function_args synapse_signal_id]).to be_empty
     described_class.new.poll(now: now + 120)
     expect(receiver).to be_empty
     expect(tasks.where(relationship_id: sibling.id)).to be_empty
@@ -235,9 +242,154 @@ RSpec.describe Legion::Extensions::Tasker::Helpers::TechnicalRecovery, 'workflow
     end
   end
 
+  [false, true].each do |direct|
+    context(direct ? 'on a direct completion' : 'on recovery') do
+      let(:handler) { direct ? Legion::Extensions::Tasker::Runners::CheckSubtask : worker }
+      let(:delayed) { Legion::Extensions::Tasker::Runners::FetchDelayed }
+
+      it 'keeps the committed child out of the legacy delayed scan before the first publication' do
+        source_task = parent
+        allow(handler).to receive(:tasker_deliver) do
+          child = tasks.first(parent_id: source_task.id)
+          expect(child.status).to eq('task.dispatching')
+          expect(tasks.where(status: 'task.delayed')).to be_empty
+          expect(signals.first.task_id).to eq(child.id)
+          expect(receiver).to be_empty
+          raise 'stopped before publication'
+        end
+        expect { direct ? direct_check(source_task) : worker.poll(now: now) }.to raise_error('stopped before publication')
+        child = tasks.first(parent_id: source_task.id)
+        expect(delayed.fetch(now: now + 10)).to include(dispatched: 1)
+        expect(delayed.fetch(now: now + 20)).to include(dispatched: 0)
+        expect(receiver.pop(timeout: 1)).to include(task_id: child.id, parent_id: source_task.id, master_id: source_task.id, args: { status: 'ready' })
+        expect(child.refresh.status).to eq('task.queued')
+        expect(receiver).to be_empty
+        expect(signals.count).to eq(1)
+      end
+
+      it 'retains the claim after a publisher raises following delivery' do
+        source_task = parent
+        allow(Legion::Transport::Publisher).to receive(:publish).and_wrap_original do |publish, **args|
+          publish.call(**args)
+          raise 'confirmation interrupted'
+        end
+        expect { direct ? direct_check(source_task) : worker.poll(now: now) }.to raise_error('confirmation interrupted')
+        child = tasks.first(parent_id: source_task.id)
+        expect(receiver.pop(timeout: 1)).to include(task_id: child.id, args: { status: 'ready' })
+        expect(child.status).to eq('task.queued')
+        direct_check(source_task)
+        expect(delayed.fetch(now: now + 100)).to include(dispatched: 0)
+        expect(Legion::Transport::Publisher).to have_received(:publish).once
+        expect(receiver).to be_empty
+      end
+
+      it 'settles cancellation on the reserved child without touching an unrelated reservation' do
+        child = rejected_delivery(direct: direct)
+        unrelated = tasks.create(status: 'task.dispatching', task_delay: 0, cancelled_at: now, relationship_id: link.id)
+        child.update(cancelled_at: now)
+        expect(delayed.fetch(now: now + 100)).to include(dispatched: 0, cancelled: 1)
+        expect(child.refresh.status).to eq('task.cancelled')
+        expect(unrelated.refresh.status).to eq('task.dispatching')
+        expect(receiver).to be_empty
+      end
+
+      it 'leaves work for the owning tenant and keeps ordinary delayed jobs moving' do
+        child = rejected_delivery(direct: direct)
+        source_task = tasks[child.parent_id]
+        cli = tasks.create(function_id: target.id, status: 'task.delayed', task_delay: 0, function_args: Legion::JSON.dump({ job: 'cli' }))
+        Legion::Settings.with_overlay(data: { tenant_id: 'other' }) do
+          expect(direct_check(source_task)).to include(subtasks: 0)
+          expect(delayed.fetch(now: now + 100)).to include(dispatched: 1)
+          expect(child.refresh.status).to eq('task.dispatching')
+          expect(receiver.pop(timeout: 1)).to include(task_id: cli.id)
+        end
+        expect(delayed.fetch(now: now + 100)).to include(dispatched: 1)
+        expect(receiver.pop(timeout: 1)).to include(task_id: child.id)
+        expect(receiver).to be_empty
+      end
+    end
+  end
+
+  it 'delivers a legacy unbounded direct review without enrolling it in recovery' do
+    link.update(options: nil)
+    source_task = parent
+    expect(worker.poll(now: now)).to be_nil
+    expect(direct_check(source_task)).to include(created: 1)
+    expect(receiver.pop(timeout: 1)).to include(parent_id: source_task.id, args: { status: 'ready' })
+    expect(receiver).to be_empty
+  end
+
+  it 'preserves a confirmed unsent child when encryption is unavailable' do
+    source_task = parent
+    Legion::Settings.with_overlay(transport: { messages: { encrypt: true } }, crypt: { cs_encrypt_ready: false }) do
+      expect { direct_check(source_task) }.to raise_error(Legion::Transport::EncryptionNotReady)
+    end
+    child = tasks.first(parent_id: source_task.id)
+    expect(child.status).to eq('task.dispatching')
+    expect(receiver).to be_empty
+    expect(direct_check(source_task)).to include(created: 0)
+    expect(receiver.pop(timeout: 1)).to include(task_id: child.id)
+    expect(receiver).to be_empty
+  end
+
+  it 'preserves the master of a tracked ordinary completion and accepts equivalent saved JSON' do
+    source_task = parent(master_id: parent.id)
+    @tasker_queues.first.unbind('lex.synapse', routing_key: '#')
+    expect { direct_check(source_task) }.to raise_error(Legion::Transport::PublishRejected)
+    child = tasks.first(parent_id: source_task.id)
+    child.update(function_args: '{ "status": "ready" }')
+    @tasker_queues.first.bind('lex.synapse', routing_key: '#')
+    expect(direct_check(source_task)).to include(created: 0)
+    expect(receiver.pop(timeout: 1)).to include(task_id: child.id, master_id: source_task.master_id)
+    expect(receiver).to be_empty
+  end
+
+  it 'does not replace an unkeyed terminal child on direct completion' do
+    source_task = parent
+    existing = tasks.create(parent_id: source_task.id, relationship_id: link.id, function_id: target.id, status: 'task.exception')
+    expect(direct_check(source_task)).to include(created: 0)
+    expect(tasks.where(parent_id: source_task.id).count).to eq(1)
+    expect(existing.refresh.status).to eq('task.exception')
+    expect(integration).not_to have_received(:evaluate_relationship)
+    expect(receiver).to be_empty
+  end
+
+  %i[prefix tenant enrollment cutoff signal digest type].each do |change|
+    it "blocks a stale direct review on a repeated completion after #{change}" do
+      child = rejected_delivery(direct: true)
+      case change
+      when :prefix then target.runner.update(routing_key: 'changed')
+      when :tenant then target.update(tenant_id: 'other')
+      when :enrollment then allow(review).to receive(:review_route_id).and_return(nil)
+      when :cutoff then link.update(options: nil)
+      when :signal then signals.first.update(passed_attention: false)
+      when :digest then signals.first.update(evaluation_result: Legion::JSON.dump(decision.merge(result_digest: 'changed')))
+      when :type then child.update(payload: Legion::JSON.dump(Legion::JSON.load(child.payload).except(:relationship_type)))
+      end
+      direct_check(tasks[child.parent_id])
+      expect(child.refresh.status).to eq('task.blocked')
+      expect(receiver).to be_empty
+    end
+  end
+
+  it 'preserves older delayed reviews for their owner and checks their registered route without a recovery marker' do
+    child = rejected_delivery(direct: true)
+    saved = Legion::JSON.load(child.payload).except(:review_cutoff)
+    child.update(status: 'task.delayed', payload: Legion::JSON.dump(saved))
+    delayed = Legion::Extensions::Tasker::Runners::FetchDelayed
+    Legion::Settings.with_overlay(data: { tenant_id: 'other' }) do
+      expect(delayed.fetch(now: now + 100)).to include(dispatched: 0)
+      expect(child.refresh.status).to eq('task.delayed')
+    end
+    target.runner.update(routing_key: 'other')
+    expect(delayed.fetch(now: now + 100)).to include(dispatched: 0)
+    expect(child.refresh.status).to eq('task.blocked')
+    expect(receiver).to be_empty
+  end
+
   it 'allows only the existing delayed worker to deliver a definite rejection' do
     child = rejected_delivery
-    expect(child.status).to eq('task.delayed')
+    expect(child.status).to eq('task.dispatching')
     expect(signals.first.task_id).to eq(child.id)
     described_class.new.poll(now: now + 100)
     expect(receiver).to be_empty

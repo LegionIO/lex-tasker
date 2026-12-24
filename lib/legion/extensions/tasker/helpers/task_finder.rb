@@ -164,24 +164,25 @@ module Legion
             options = dispatch.fetch(:options)
             type = dispatch[:relationship_type]
             measured = %w[synapse_review technical_canary].include?(type)
-            return true unless measured || dispatch.key?(:review_recovery) || (task[:parent_id] && options[:synapse_signal_id])
+            return false unless review_type_matches?(type: type, dispatch: dispatch, task: task)
+            return true unless measured || (task[:parent_id] && options[:synapse_signal_id])
             return false unless options[:parent_id] == task[:parent_id] && options[:tenant_id] == task[:tenant_id]
             return false unless options[:relationship_id] == task[:relationship_id]
 
             parent = Legion::Data::Model::Task[task[:parent_id]]
             return false unless parent && parent[:tenant_id] == task[:tenant_id]
 
-            if dispatch.key?(:review_recovery) && !(type == 'synapse_review' && recovered_review_current?(task: task, dispatch: dispatch, options: options))
-              return false
-            end
+            return true unless measured
+            return false unless tasker_measured_current?(type: type, parent: parent.values, task: task, options: options)
 
-            !measured || tasker_measured_current?(type: type, parent: parent.values, task: task, options: options)
+            type != 'synapse_review' || review_dispatch_current?(task: task, dispatch: dispatch, options: options)
           end
 
           def tasker_measured_current?(type:, parent:, task:, options:)
             return false unless options[:results] == options[:args] && !options.key?(:function_args)
             return false unless options[:synapse_signal_id].is_a?(Integer) && options[:synapse_signal_id].positive?
             return tasker_canary_current?(parent: parent, task: task, options: options) if type == 'technical_canary'
+            return false unless task[:master_id] == (parent[:master_id] || parent[:id]) && options[:master_id] == task[:master_id]
             return false unless options[:args] == { status: 'ready' }
             return false unless tasker_parent_receipt?(parent: parent, trigger_id: options[:trigger_function_id], tenant_id: task[:tenant_id],
                                                        expected: { success: true, status: 'ready' })
@@ -246,7 +247,11 @@ module Legion
           def tasker_deliver(task:, dispatch:, attached: false)
             model = Legion::Data::Model::Task
             pending = task_status(name: :delayed)
-            pending = task_status(name: :dispatching) if dispatch[:relationship_type] == 'technical_canary' && task[:status] == task_status(name: :dispatching)
+            if task[:status] == task_status(name: :dispatching)
+              return false unless dispatch[:relationship_type] == 'technical_canary' || reserved_review?(task: task)
+
+              pending = task[:status]
+            end
             unless tasker_synapse_current?(task: task, dispatch: dispatch)
               model.where(id: task[:id], status: pending).update(status: task_status(name: :blocked))
               log.warn("Tasker blocked stale Synapse delivery task_id=#{task[:id]} relationship_id=#{task[:relationship_id]}")
@@ -268,15 +273,27 @@ module Legion
             selection.merge!(task.slice(:parent_id, :relationship_id, :tenant_id)) if dispatch[:options][:synapse_signal_id] && task[:parent_id]
             return false if model.where(selection).update(status: queued).zero?
 
+            tasker_publish_claim(task: task, dispatch: dispatch, type: type, attached: attached, queued: queued, pending: pending)
+          end
+
+          def tasker_publish_claim(task:, dispatch:, type:, attached:, queued:, pending:)
             restore_pending = true
             begin
-              tasker_publish(type: type, options: dispatch.fetch(:options), attached: attached)
+              tasker_publish(type: type, options: dispatch.fetch(:options), attached: attached) do
+                # An unexpected exception once publication begins cannot prove
+                # the broker rejected this review.
+                restore_pending = false if dispatch[:relationship_type] == 'synapse_review'
+              end
               restore_pending = false
+            rescue Legion::Transport::EncryptionNotReady, Legion::Transport::PayloadTooLarge, Legion::Transport::TenantQuota::QuotaExceededError => e
+              restore_pending = true
+              handle_exception(e, level: :warn, handled: false, operation: :tasker_prepare_publication, task_id: task[:id])
+              raise
             rescue Legion::Transport::PublishRejected => e
               restore_pending = tasker_retryable_publication?(dispatch: dispatch, rejection: e)
               raise
             ensure
-              model.where(id: task[:id], status: queued).update(status: pending) if restore_pending
+              Legion::Data::Model::Task.where(id: task[:id], status: queued).update(status: pending) if restore_pending
             end
             true
           end
@@ -295,7 +312,9 @@ module Legion
             end
             klass = type == :dynamic ? Legion::Transport::Messages::Dynamic : Legion::Transport::Messages::SubTask
             tasker_attach_synapse(options: options, task_id: options.fetch(:task_id)) unless attached
-            klass.new(**options.except(:synapse_signal_id)).publish!
+            message = klass.new(**options.except(:synapse_signal_id))
+            yield if block_given?
+            message.publish!
           end
 
           def tasker_attach_synapse(options:, task_id:)

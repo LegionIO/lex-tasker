@@ -1,7 +1,5 @@
 # frozen_string_literal: true
 
-require 'digest/sha2'
-
 module Legion
   module Extensions
     module Tasker
@@ -95,14 +93,9 @@ module Legion
           # Synapse stores the decision separately from the child. Preserve
           # ambiguous records for inspection without claiming or replacing them.
           def reusable_review_signal?(signal:, parent_id:)
-            return false unless signal[:success_credit_pending] == true && signal[:passed_attention] == true && signal[:transform_success] == true
             return false if signal.values.values_at(:task_id, :target_function, :target_runner_class, :downstream_outcome).any?
 
-            decision = decoded(value: signal[:evaluation_result], task_id: parent_id)
-            return false unless decision.is_a?(Hash) && %w[observe filter transform autonomous].include?(decision[:mode])
-
-            digest = Digest::SHA256.hexdigest(json_dump({ status: 'ready' }))
-            decision == { mode: decision[:mode], passed: true, transformed: false, result_digest: digest }
+            admitted_review_signal?(signal: signal, parent_id: parent_id)
           end
 
           # The normal child transaction already holds the parent lock. A
@@ -122,7 +115,7 @@ module Legion
             dispatch = json_load(values[:payload])
             dispatch[:review_recovery] = @review.slice(:synapse, :relationship, :cutoff)
             values[:payload] = json_dump(dispatch)
-            super(values: values, type: type, envelope: envelope, delayed_signal: true)
+            super
           end
 
           def tasker_deliver_child(task:, created:, type:)

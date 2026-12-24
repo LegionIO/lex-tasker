@@ -23,9 +23,11 @@ module Legion
               break if counts.values_at(:dispatched, :cancelled, :expired).sum >= limit
 
               task = row.values
+              next if task[:status] == task_status(name: :dispatching) && !reserved_review?(task: task)
+
               blocked, payload = tasker_delayed_work(task: task, now: now)
               if blocked
-                changed = Legion::Data::Model::Task.where(id: task[:id], status: task_status(name: :delayed)).update(status: blocked)
+                changed = Legion::Data::Model::Task.where(id: task[:id], status: task[:status]).update(status: blocked)
                 counts[blocked == task_status(name: :cancelled) ? :cancelled : :expired] += changed
                 next
               end
@@ -48,7 +50,7 @@ module Legion
           def push(now: Time.now, **opts)
             return { success: false, requested: false, reason: :data_unavailable } unless data_connected?
 
-            requested = !tasker_pending(now: now).empty?
+            requested = tasker_pending(now: now).any? { |row| row[:status] == task_status(name: :delayed) || reserved_review?(task: row.values) }
             Legion::Extensions::Tasker::Transport::Messages::FetchDelayed.new.publish! if requested
             recovery = opts[:technical_recovery]
             receipt = recovery.poll if recovery.is_a?(Legion::Extensions::Tasker::Helpers::TechnicalRecovery)
@@ -77,7 +79,12 @@ module Legion
             model = Legion::Data::Model::Task
             task = Sequel[:tasks]
             parent = Sequel[:tasker_parent]
-            pending = model.where(task[:status] => task_status(name: :delayed))
+            review = Sequel[:tasker_review]
+            reservation = Sequel.&({ task[:status] => task_status(name: :dispatching), task[:task_delay] => 0 },
+                                   Sequel.~(task[:idempotency_key] => nil), Sequel.~(review[:id] => nil))
+            pending = model.left_join(Sequel.as(:relationships, :tasker_review), id: task[:relationship_id], relationship_type: 'synapse_review')
+                           .where(Sequel.|({ task[:status] => task_status(name: :delayed) }, reservation))
+                           .where(Sequel.|({ review[:id] => nil }, { task[:tenant_id] => Legion::Settings.dig(:data, :tenant_id) }))
                            .left_join(Sequel.as(:tasks, :tasker_parent), id: task[:parent_id])
                            .select_all(:tasks)
                            .select_append(parent[:status].as(:parent_status), parent[:cancelled_at].as(:parent_cancelled_at))
