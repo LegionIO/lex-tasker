@@ -188,8 +188,11 @@ module Legion
           def tasker_evaluate_synapse(relationship:, evaluation_key:, input:, mismatch:)
             # Synapse is an optional extension. Unwrapped relationships use the ordinary stages.
             measured = tasker_measured?(relationship: relationship)
-            tasker_require_canary! if relationship[:relationship_type] == 'technical_canary'
-            return (measured ? nil : { wrapped: false }) unless defined?(Legion::Extensions::Synapse::Integration)
+            if relationship[:relationship_type] == 'technical_canary'
+              tasker_require_canary!
+            elsif !tasker_synapse_available?
+              return measured ? nil : { wrapped: false }
+            end
             return if mismatch && measured
 
             # Synapse owns enrollment. It can decline a scoped delivery before

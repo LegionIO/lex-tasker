@@ -105,6 +105,13 @@ per actor. Each pass examines up to `batch_size` candidates (10), with a
 are positive integers and the window must exceed the grace period. Set
 `enabled` to `false` to turn off recovery while retaining ordinary delayed work.
 
+After a host reload Tasker checks whether Synapse is available before
+evaluating or attaching a signal. Older Synapse versions use the host’s
+dispatch policy when available. Unwrapped jobs keep their ordinary routing,
+while a previously correlated job waits for its integration to return.
+Recovery waits for both Scheduler and Synapse. Standalone clients require
+no host registry.
+
 ### Opt-in GAIA workflow review
 
 Install Tasker 0.4.2 or later and Synapse 0.4.43 or later on all workers

@@ -14,16 +14,17 @@ module Legion
           include Legion::Extensions::Tasker::Runners::CheckSubtask
 
           def poll(now: Time.now, clock: ::Process.clock_gettime(::Process::CLOCK_MONOTONIC), **)
+            return if @due && @due > clock
+
             # Recovery is optional on a Tasker-only host. Its absence must
             # never suppress the existing delayed queue wakeup.
             return unless defined?(Legion::Extensions::Synapse::Helpers::TechnicalCanary)
-            return unless defined?(Legion::Extensions::Synapse::Integration)
             return unless defined?(Legion::Extensions::Scheduler::Data::Model::ScheduleOccurrence)
-
-            return if @due && @due > clock
 
             @policy = settings.fetch(:technical_recovery)
             return unless @policy[:enabled] == true && Legion::Settings[:client][:shutting_down] != true
+            return unless tasker_runner_available?(runner_class: 'Legion::Extensions::Scheduler::Runners::Schedule')
+            return unless tasker_synapse_available?
 
             validate_policy!
             @due = clock + @policy[:interval_seconds]

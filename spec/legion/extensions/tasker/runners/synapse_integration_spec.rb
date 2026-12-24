@@ -233,6 +233,22 @@ RSpec.describe 'Optional synapse relationship integration' do
     expect(integration).not_to have_received(:attach_task)
   end
 
+  it 'honors a stopped host handle even when a previous activation left the integration loaded' do
+    receiver = bind_task_receiver(exchange: 'task')
+    allow(Legion::Extensions).to receive(:dispatch_allowed_for_runner?).with('Legion::Extensions::Synapse::Runners::Evaluate').and_return(false)
+    expect(runner.check_subtasks(**options)).to include(created: 1)
+    expect(receiver.pop(timeout: 2)).to include(conditions: '{"all":[]}', transformation: '{"old":true}')
+    expect(integration).not_to have_received(:evaluate_relationship)
+    expect(integration).not_to have_received(:attach_task)
+  end
+
+  it 'propagates an active but inconsistent store instead of sending an unverified fallback' do
+    allow(integration).to receive(:available?).and_raise(Sequel::Error, 'wrong database')
+    expect { runner.check_subtasks(**options) }.to raise_error(Sequel::Error, 'wrong database')
+    expect(integration).not_to have_received(:evaluate_relationship)
+    expect(Legion::Data::Model::Task.where(parent_id: source.id)).to be_empty
+  end
+
   it 'reuses children after delivery and after completion without recording another evaluation' do
     receiver = bind_task_receiver(exchange: 'example')
     result = runner.check_subtasks(**options)
@@ -313,6 +329,23 @@ RSpec.describe 'Optional synapse relationship integration' do
     expect(integration).to have_received(:evaluate_relationship).once
     expect(integration).to have_received(:attach_task).with(signal_id: 123, task_id: child.id, runner_class: 'Example::Target', function: 'consume').twice
     expect(Timeout.timeout(5) { receiver.pop }).to include(args: { mapped: 7 }, task_id: child.id)
+    expect(receiver).to be_empty
+  end
+
+  it 'keeps an existing signal pending through a role change and still delivers the next independent job' do
+    receiver = bind_task_receiver(exchange: 'example')
+    fixture[:relationship].update(delay: 10)
+    child = Legion::Data::Model::Task[runner.check_subtasks(**options)[:task_ids].first]
+    cli = Legion::Data::Model::Task.create(function_id: fixture[:action].id, status: 'task.delayed', task_delay: 0,
+                                           function_args: Legion::JSON.dump({ job: 'cli' }))
+    allow(integration).to receive(:available?).and_return(false)
+    expect { delayed.fetch(now: child.created + 10) }.to raise_error(Legion::Extensions::Tasker::Helpers::TaskFinder::SynapseUnavailable)
+    expect(receiver.pop(timeout: 2)).to include(task_id: cli.id)
+    expect(child.refresh.status).to eq('task.delayed')
+    expect(integration).to have_received(:attach_task).once
+    allow(integration).to receive(:available?).and_return(true)
+    expect(delayed.fetch(now: child.created + 11)).to include(dispatched: 1)
+    expect(receiver.pop(timeout: 2)).to include(task_id: child.id, args: { mapped: 7 })
     expect(receiver).to be_empty
   end
 

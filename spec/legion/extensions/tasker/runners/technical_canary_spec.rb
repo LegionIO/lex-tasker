@@ -106,6 +106,18 @@ RSpec.describe Legion::Extensions::Tasker::Runners::CheckSubtask, 'measured tech
     expect(receiver).to be_empty
   end
 
+  it 'retries eligible receipts while the old loaded integration is disabled' do
+    allow(integration).to receive(:available?).and_return(false)
+    expect { described_class.check_subtasks(**options) }.to raise_error(Legion::Extensions::Tasker::Helpers::TaskFinder::SynapseUnavailable)
+    expect(integration).not_to have_received(:evaluate_relationship)
+    expect(Legion::Data::Model::Task.where(parent_id: parent.id)).to be_empty
+    allow(integration).to receive(:available?).and_return(true)
+    expect(described_class.check_subtasks(**options)).to include(created: 1)
+    expect(described_class.check_subtasks(**options)).to include(created: 0)
+    expect(receiver.pop(timeout: 2)).to include(parent_id: parent.id)
+    expect(receiver).to be_empty
+  end
+
   it 'rechecks enrollment before resuming a rejected publication' do
     @tasker_queues.first.unbind('example', routing_key: '#')
     expect { described_class.check_subtasks(**options) }.to raise_error(Legion::Transport::PublishRejected)

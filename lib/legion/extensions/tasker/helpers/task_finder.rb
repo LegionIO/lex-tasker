@@ -183,10 +183,25 @@ module Legion
             tasker_review_active?(task: task, trigger_id: options[:trigger_function_id])
           end
 
+          # Standalone clients have no host registry. On the host, a constant
+          # can remain loaded even after a role change stopped its extension.
+          def tasker_runner_available?(runner_class:)
+            return true unless defined?(Legion::Extensions.dispatch_allowed_for_runner?)
+
+            Legion::Extensions.dispatch_allowed_for_runner?(runner_class)
+          end
+
+          def tasker_synapse_available?
+            return false unless defined?(Legion::Extensions::Synapse::Integration)
+            return Legion::Extensions::Synapse::Integration.available? if defined?(Legion::Extensions::Synapse::Integration.available?)
+
+            tasker_runner_available?(runner_class: 'Legion::Extensions::Synapse::Runners::Evaluate')
+          end
+
           # A worker without Synapse 0.4.44 cannot consume the collector
           # receipt. Let the subscription retry it on a compatible worker.
           def tasker_require_canary!
-            return if defined?(Legion::Extensions::Synapse::Integration) && defined?(Legion::Extensions::Synapse::Helpers::TechnicalCanary)
+            return if defined?(Legion::Extensions::Synapse::Helpers::TechnicalCanary) && tasker_synapse_available?
 
             raise SynapseUnavailable, 'Synapse technical evaluation unavailable'
           end
@@ -211,7 +226,7 @@ module Legion
 
             # Synapse owns the format. Retain pending work when a worker has
             # not loaded the optional extension that interprets the boundary.
-            unless defined?(Legion::Extensions::Synapse::Helpers::RelationshipWrapper.review_cutoff)
+            unless defined?(Legion::Extensions::Synapse::Helpers::RelationshipWrapper.review_cutoff) && tasker_synapse_available?
               raise SynapseUnavailable, 'Synapse review activation check unavailable' if pending
 
               return false
@@ -267,7 +282,7 @@ module Legion
           def tasker_attach_synapse(options:, task_id:)
             signal_id = options[:synapse_signal_id]
             return unless signal_id
-            raise SynapseUnavailable, 'synapse integration unavailable for correlated dispatch' unless defined?(Legion::Extensions::Synapse::Integration)
+            raise SynapseUnavailable, 'synapse integration unavailable for correlated dispatch' unless tasker_synapse_available?
 
             Legion::Extensions::Synapse::Integration.attach_task(
               signal_id: signal_id, task_id: task_id, runner_class: options.fetch(:runner_class), function: options.fetch(:function)

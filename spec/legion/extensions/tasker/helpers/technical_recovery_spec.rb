@@ -132,6 +132,23 @@ RSpec.describe Legion::Extensions::Tasker::Helpers::TechnicalRecovery do
     end
   end
 
+  it 'skips recovery while either peer is excluded from the running host' do
+    task = completed_poll
+    worker = described_class.new
+    allow(Legion::Extensions).to receive(:dispatch_allowed_for_runner?).with('Legion::Extensions::Scheduler::Runners::Schedule').and_return(false)
+    worker.poll(now: now)
+    allow(Legion::Extensions).to receive(:dispatch_allowed_for_runner?).with('Legion::Extensions::Scheduler::Runners::Schedule').and_return(true)
+    allow(integration).to receive(:available?).and_return(false)
+    worker.poll(now: now)
+    expect(wrapper).not_to have_received(:status)
+    expect(receiver).to be_empty
+
+    allow(integration).to receive(:available?).and_return(true)
+    worker.poll(now: now)
+    expect(receiver.pop(timeout: 2)).to include(parent_id: task.id)
+    expect(receiver).to be_empty
+  end
+
   it 'retries a rejected technical publication from the reserved child, preserving its signal' do
     task = completed_poll
     @tasker_queues.first.unbind('example', routing_key: '#')
