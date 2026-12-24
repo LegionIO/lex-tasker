@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.4.3] - 2026-12-24
+
+### Added
+- Admit a `technical_canary` child only for a completed, scoped collector task with a matching stored event and an enrolled Synapse signal. Recheck the relationship before delivery and retain the original evidence.
+
 ## [0.4.2] - 2026-12-23
 
 ### Added

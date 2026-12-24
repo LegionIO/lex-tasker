@@ -8,7 +8,7 @@ Task persistence and routing for [LegionIO](https://github.com/LegionIO/LegionIO
 gem install lex-tasker
 ```
 
-Version 0.4.2 requires `legion-settings >= 1.4.5`, `legion-data >= 1.11.0`, and released `legion-transport >= 1.4.32`. Actor mode requires Core to propagate persistence errors. Run Data migrations before starting Tasker. The framework discovers the extension's runners, queues, and actors automatically. The standalone lookup client does not require Core.
+Version 0.4.3 requires `legion-settings >= 1.4.5`, `legion-data >= 1.11.0`, and released `legion-transport >= 1.4.32`. Actor mode requires Core to propagate persistence errors. Run Data migrations before starting Tasker. The framework discovers the extension's runners, queues, and actors automatically. The standalone lookup client does not require Core.
 
 `LEGION_MODE=lite` uses in-process transport; Tasker still requires a real database. Lite mode is useful for integration tests but does not make the in-process broker durable.
 
@@ -67,6 +67,19 @@ only with an unscoped parent. Tasker checks again before creating the child
 and before publishing delayed work. A conflicting replay cannot wake a pending
 child. Untracked polls and ordinary static relationships retain their existing
 routing behavior.
+
+### Independent technical evaluations
+
+The optional `github.technical.eval` relationship uses type `technical_canary`.
+It requires a completed source task with the same tenant and exactly one
+recorded event. Tasker sends the stored event to Eval only when Synapse
+admits it unchanged and supplies a signal. A missing integration, an idle
+poll or an altered receipt cannot dispatch an ordinary fallback job.
+
+Use GitHub 0.3.10+, Eval 0.3.16+, Scheduler 0.4.2+ and Synapse 0.4.44+ for
+this workflow. Enable the source and evaluator in the host configuration,
+then inspect `legionio workflow github-eval --enable --dry-run` before
+activating. `--history` reports poll and evaluation jobs separately.
 
 ### Opt-in GAIA workflow review
 

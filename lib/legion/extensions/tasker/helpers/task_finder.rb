@@ -147,39 +147,49 @@ module Legion
             [task_status(name: :expired), 'expired', 'timeout', 'timed_out']
           end
 
-          # Planned, drafted and ready are all successful executions. Only
-          # the ready stage carries this receipt on the committed parent.
-          def tasker_review_parent?(parent:, trigger_id:, tenant_id:)
+          def tasker_parent_receipt?(parent:, trigger_id:, tenant_id:, expected:)
             return false unless parent[:id] && parent[:function_id] == trigger_id && parent[:tenant_id] == tenant_id
             return false unless parent[:status] == task_status(name: :completed) && !parent[:cancelled_at]
             return false unless parent[:results].is_a?(String) && !parent[:results].empty?
 
-            json_load(parent[:results]) == { success: true, status: 'ready' }
+            json_load(parent[:results]) == expected
           rescue Legion::JSON::ParseError => e
-            handle_exception(e, level: :warn, operation: :tasker_review_parent, task_id: parent[:id])
+            handle_exception(e, level: :warn, operation: :tasker_parent_receipt, task_id: parent[:id])
             false
           end
 
           def tasker_synapse_current?(task:, dispatch:)
             options = dispatch.fetch(:options)
-            review = dispatch[:relationship_type] == 'synapse_review'
-            return true unless review || (task[:parent_id] && options[:synapse_signal_id])
+            type = dispatch[:relationship_type]
+            measured = %w[synapse_review technical_canary].include?(type)
+            return true unless measured || (task[:parent_id] && options[:synapse_signal_id])
             return false unless options[:parent_id] == task[:parent_id] && options[:tenant_id] == task[:tenant_id]
             return false unless options[:relationship_id] == task[:relationship_id]
 
             parent = Legion::Data::Model::Task[task[:parent_id]]
             return false unless parent && parent[:tenant_id] == task[:tenant_id]
 
-            !review || tasker_review_current?(parent: parent.values, task: task, options: options)
+            !measured || tasker_measured_current?(type: type, parent: parent.values, task: task, options: options)
           end
 
-          def tasker_review_current?(parent:, task:, options:)
-            return false unless options[:args] == { status: 'ready' }
+          def tasker_measured_current?(type:, parent:, task:, options:)
             return false unless options[:results] == options[:args] && !options.key?(:function_args)
             return false unless options[:synapse_signal_id].is_a?(Integer) && options[:synapse_signal_id].positive?
-            return false unless tasker_review_parent?(parent: parent, trigger_id: options[:trigger_function_id], tenant_id: task[:tenant_id])
+            return tasker_canary_current?(parent: parent, task: task, options: options) if type == 'technical_canary'
+            return false unless options[:args] == { status: 'ready' }
+            return false unless tasker_parent_receipt?(parent: parent, trigger_id: options[:trigger_function_id], tenant_id: task[:tenant_id],
+                                                       expected: { success: true, status: 'ready' })
 
             tasker_review_active?(task: task, trigger_id: options[:trigger_function_id])
+          end
+
+          def tasker_canary_current?(parent:, task:, options:)
+            raise SynapseUnavailable, 'Synapse technical evaluation unavailable' unless defined?(Legion::Extensions::Synapse::Helpers::TechnicalCanary)
+            return false unless tasker_parent_receipt?(parent: parent, trigger_id: options[:trigger_function_id],
+                                                       tenant_id: task[:tenant_id], expected: options[:args])
+
+            route = Legion::Extensions::Synapse::Helpers::RelationshipWrapper.status(relationship_id: task[:relationship_id])
+            route[:success] && route[:enrolled] && route[:source_function_id] == parent[:function_id] && route[:target_function_id] == task[:function_id]
           end
 
           def tasker_review_active?(task:, trigger_id:)

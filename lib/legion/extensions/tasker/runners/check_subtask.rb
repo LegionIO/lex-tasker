@@ -120,7 +120,7 @@ module Legion
             stage = tasker_stage(envelope: envelope)
             envelope[:routing_key] = stage[:routing_key]
             dispatch = { message_type: stage[:message_type], options: envelope }
-            dispatch[:relationship_type] = relationship[:relationship_type] if input[:review_task]
+            dispatch[:relationship_type] = relationship[:relationship_type] if tasker_measured?(relationship: relationship)
             values = {
               relationship_id: relationship[:relationship_id], function_id: relationship[:function_id],
               parent_id: parent[:id], master_id: envelope[:master_id], depth: depth,
@@ -128,18 +128,36 @@ module Legion
               payload: json_dump(dispatch), function_args: json_dump(envelope[:args])
             }
             values[:tenant_id] = parent[:tenant_id] if evaluation[:wrapped] && parent[:id]
-            child = tasker_store_child(key: key, values: values, envelope: envelope, context: context, review_task: input[:review_task])
+            child = tasker_store_child(key: key, values: values, envelope: envelope, context: context, type: dispatch[:relationship_type])
             tasker_deliver_child(**child) if child
           end
 
           def tasker_relationships(trigger:, parent:, context:)
             find_subtasks(trigger_id: trigger[:function_id]).select do |relationship|
-              if relationship[:relationship_type] == 'synapse_review'
+              case relationship[:relationship_type]
+              when 'synapse_review'
                 tasker_review_ready?(relationship: relationship, parent: parent, context: context)
+              when 'technical_canary'
+                tasker_canary_ready?(relationship: relationship, parent: parent, context: context)
               else
                 relationship[:allow_new_chains] || (relationship[:chain_id] && relationship[:chain_id] == context[:chain_id])
               end
             end
+          end
+
+          def tasker_measured?(relationship:)
+            %w[synapse_review technical_canary].include?(relationship[:relationship_type])
+          end
+
+          def tasker_canary_ready?(relationship:, parent:, context:)
+            return false unless defined?(Legion::Extensions::Synapse::Helpers::TechnicalCanary)
+            return false unless relationship[:allow_new_chains] && relationship[:status] == 'active'
+            return false unless context[:required_parent_status] == task_status(name: :completed) && !context[:gaia_private]
+
+            input = context.fetch(:result) { context[:results] }
+            return false unless input.is_a?(Hash) && input[:success] == true && input[:events].is_a?(Array) && input[:events].one?
+
+            tasker_parent_receipt?(parent: parent, trigger_id: relationship[:trigger_id], tenant_id: context[:tenant_id], expected: input)
           end
 
           # Filter before counting fanout. A review consumes exactly one
@@ -147,7 +165,8 @@ module Legion
           def tasker_review_ready?(relationship:, parent:, context:)
             return false unless relationship[:allow_new_chains] && relationship[:status] == 'active'
             return false unless context[:required_parent_status] == task_status(name: :completed) && !context[:gaia_private]
-            return false unless tasker_review_parent?(parent: parent, trigger_id: relationship[:trigger_id], tenant_id: context[:tenant_id])
+            return false unless tasker_parent_receipt?(parent: parent, trigger_id: relationship[:trigger_id], tenant_id: context[:tenant_id],
+                                                       expected: { success: true, status: 'ready' })
             return false unless tasker_review_after_activation?(parent_id: parent[:id], options: relationship[:options])
 
             receipt = context.fetch(:result) { context[:results] }
@@ -155,21 +174,23 @@ module Legion
           end
 
           def tasker_relationship_input(relationship:, parent:, result:, context:)
+            return { payload: result, original_args: {} } if relationship[:relationship_type] == 'technical_canary'
             return { payload: result, original_args: context[:original_args] } unless relationship[:relationship_type] == 'synapse_review'
 
             { payload: { status: 'ready' }, original_args: {}, review_task: { parent_id: parent[:id], tenant_id: parent[:tenant_id] } }
           end
 
-          def tasker_review_admitted?(evaluation:)
+          def tasker_signal_admitted?(evaluation:, expected:)
             evaluation[:wrapped] == true && evaluation[:allowed] == true && !evaluation[:error] && evaluation[:success] != false &&
               evaluation[:signal_id].is_a?(Integer) && evaluation[:signal_id].positive? &&
-              evaluation[:result] == { status: 'ready' }
+              evaluation[:result] == expected
           end
 
           def tasker_evaluate_synapse(relationship:, evaluation_key:, input:, mismatch:)
             # Synapse is an optional extension. Unwrapped relationships use the ordinary stages.
-            return (input[:review_task] ? nil : { wrapped: false }) unless defined?(Legion::Extensions::Synapse::Integration)
-            return if mismatch && input[:review_task]
+            measured = tasker_measured?(relationship: relationship)
+            return (measured ? nil : { wrapped: false }) unless defined?(Legion::Extensions::Synapse::Integration)
+            return if mismatch && measured
 
             # Synapse owns enrollment. It can decline a scoped delivery before
             # creating a signal, while unwrapped relationships keep their inputs.
@@ -178,13 +199,13 @@ module Legion
               relationship_id: relationship[:relationship_id], evaluation_key: evaluation_key, **fields
             )
             return if evaluation[:wrapped] && (mismatch || !evaluation[:allowed])
-            return if input[:review_task] && !tasker_review_admitted?(evaluation: evaluation)
+            return if measured && !tasker_signal_admitted?(evaluation: evaluation, expected: input[:payload])
 
             evaluation
           end
 
           def tasker_child_envelope(relationship:, parent:, trigger:, result:, depth:, context:)
-            review = relationship[:relationship_type] == 'synapse_review'
+            review = tasker_measured?(relationship: relationship)
             if review
               context = parent.slice(:tenant_id).compact.merge(context.slice(:deadline_at))
               relationship = relationship.except(:debug, :schema)
@@ -210,7 +231,7 @@ module Legion
             child&.values
           end
 
-          def tasker_store_child(key:, values:, envelope:, context:, review_task:)
+          def tasker_store_child(key:, values:, envelope:, context:, type:)
             model = Legion::Data::Model::Task
             delayed_signal = values[:task_delay].positive? && envelope[:synapse_signal_id]
             return { created: true, task: model.create(values).values } unless key || delayed_signal
@@ -224,7 +245,7 @@ module Legion
                 raise ArgumentError, 'subtask parent does not exist' unless parent
                 next if tasker_parent_stop(task: parent.values)
                 next if values.key?(:tenant_id) && parent[:tenant_id] != values[:tenant_id]
-                next if review_task && !tasker_review_current?(parent: parent.values, task: values, options: envelope)
+                next if type && !tasker_measured_current?(type: type, parent: parent.values, task: values, options: envelope)
                 next unless tasker_parent_ready?(parent: parent.values, trigger_id: envelope[:trigger_function_id], context: context)
 
                 existing = tasker_existing_child(key: key)

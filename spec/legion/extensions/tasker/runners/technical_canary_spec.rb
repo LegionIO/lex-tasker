@@ -1,0 +1,86 @@
+# frozen_string_literal: true
+
+require 'spec_helper'
+require 'legion/extensions/tasker/runners/check_subtask'
+require 'legion/extensions/tasker/runners/fetch_delayed'
+
+RSpec.describe Legion::Extensions::Tasker::Runners::CheckSubtask, 'measured technical deliveries' do
+  let(:integration) { double('SynapseIntegration') }
+  let(:wrapper) { double('RelationshipWrapper') }
+  let(:fixture) { seed_relationship(name: 'github.technical.eval', relationship_type: 'technical_canary') }
+  let(:parent) { Legion::Data::Model::Task[fixture[:parent][:id]] }
+  let(:relationship) { fixture[:relationship] }
+  let(:receiver) { bind_task_receiver(exchange: 'example') }
+  let(:result) { { success: true, repository: 'project/core', events: [{ event_id: 'change:123', revision: 'adjustment' }] } }
+  let(:options) do
+    completion_options(fixture: fixture, required_parent_status: 'task.completed', result: result, original_args: { note: 'unrelated' })
+  end
+
+  before do
+    parent.update(tenant_id: 'tenant', results: Legion::JSON.dump(result))
+    stub_const('Legion::Extensions::Synapse::Integration', integration)
+    stub_const('Legion::Extensions::Synapse::Helpers::TechnicalCanary', Module.new)
+    stub_const('Legion::Extensions::Synapse::Helpers::RelationshipWrapper', wrapper)
+    allow(wrapper).to receive(:status).with(relationship_id: relationship.id)
+                                      .and_return(success: true, enrolled: true, source_function_id: fixture[:trigger].id,
+                                                  target_function_id: fixture[:action].id, synapse_id: 5)
+    allow(integration).to receive(:evaluate_relationship).and_return(wrapped: true, allowed: true, signal_id: 13, result: result)
+    allow(integration).to receive(:attach_task).and_return(success: true)
+    receiver
+  end
+
+  it 'publishes only the stored receipt and uses the same child on redelivery' do
+    first = described_class.check_subtasks(**options)
+    expect(first).to include(created: 1)
+    child = Legion::Data::Model::Task[first[:task_ids].first]
+    expect(child.values).to include(parent_id: parent.id, tenant_id: 'tenant', relationship_id: relationship.id, status: 'task.queued')
+    expect(child.function_args).to eq(parent.results)
+    expect(receiver.pop(timeout: 2)).to include(task_id: child.id, args: result, results: result, parent_id: parent.id)
+    expect(child.payload).not_to include('unrelated')
+    expect(described_class.check_subtasks(**options)).to include(created: 0, task_ids: [child.id])
+    expect(integration).to have_received(:evaluate_relationship).once
+    expect(integration).to have_received(:attach_task).once
+    expect(receiver).to be_empty
+  end
+
+  it 'ignores polls, mismatched receipts, private or empty work before creating a signal' do
+    cases = [options.except(:task_id, :required_parent_status), options.except(:required_parent_status),
+             options.merge(gaia_private: true), options.merge(result: result.merge(events: [])), options.merge(result: [result]),
+             options.merge(result: result.merge(repository: 'project/other'))]
+    cases.each { |payload| expect(described_class.check_subtasks(**payload)).to include(created: 0) }
+    expect(integration).not_to have_received(:evaluate_relationship)
+    expect(receiver).to be_empty
+  end
+
+  it 'never falls back to an ordinary route without an enrolled Synapse or an exact signal' do
+    [{ wrapped: false }, { wrapped: true, allowed: true, result: result },
+     { wrapped: true, allowed: true, signal_id: 42, result: result.merge(events: []) }].each do |evaluation|
+      allow(integration).to receive(:evaluate_relationship).and_return(evaluation)
+      expect(described_class.check_subtasks(**options)).to include(created: 0)
+    end
+    hide_const('Legion::Extensions::Synapse::Integration')
+    expect(described_class.check_subtasks(**options)).to include(created: 0)
+    expect(receiver).to be_empty
+  end
+
+  it 'discards work if the parent receipt changes between evaluation and child creation' do
+    allow(integration).to receive(:evaluate_relationship) do
+      parent.update(results: nil)
+      { wrapped: true, allowed: true, signal_id: 13, result: result }
+    end
+    expect(described_class.check_subtasks(**options)).to include(created: 0)
+    expect(Legion::Data::Model::Task.where(parent_id: parent.id)).to be_empty
+    expect(receiver).to be_empty
+  end
+
+  it 'rechecks enrollment before resuming a rejected publication' do
+    @tasker_queues.first.unbind('example', routing_key: '#')
+    expect { described_class.check_subtasks(**options) }.to raise_error(Legion::Transport::PublishRejected)
+    child = Legion::Data::Model::Task.first(parent_id: parent.id)
+    @tasker_queues.first.bind('example', routing_key: '#')
+    allow(wrapper).to receive(:status).and_return(success: true, enrolled: false)
+    expect(Legion::Extensions::Tasker::Runners::FetchDelayed.fetch(now: child.created + 1)).to include(dispatched: 0)
+    expect(child.refresh.status).to eq('task.blocked')
+    expect(receiver).to be_empty
+  end
+end
