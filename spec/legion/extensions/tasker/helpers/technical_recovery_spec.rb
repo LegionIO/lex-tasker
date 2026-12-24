@@ -83,6 +83,79 @@ RSpec.describe Legion::Extensions::Tasker::Helpers::TechnicalRecovery do
     expect(Legion::Data::Model::Task.where(parent_id: task.id).count).to eq(1)
   end
 
+  context 'when shutdown overlaps a recovery page' do
+    let(:client) { Legion::Settings[:client].merge(shutting_down: false) }
+    let(:actor) { Legion::Extensions::Tasker::Actor::FetchDelayedPush.allocate }
+    let(:worker) { actor.args.fetch(:technical_recovery) }
+
+    before do
+      client
+      allow(Legion::Settings).to receive(:[]).and_call_original
+      allow(Legion::Settings).to receive(:[]).with(:client).and_return(client)
+    end
+
+    it 'rolls back an interrupted attachment, names its parent and resumes once from the same signal' do
+      task = completed_poll
+      allow(integration).to receive(:available?) { !client[:shutting_down] }
+      allow(worker).to receive(:tasker_attach_synapse).and_wrap_original do |attach, **args|
+        client[:shutting_down] = true
+        attach.call(**args)
+      end
+
+      expect(actor.runner_class.push(**actor.args)).to include(success: false, status: :deferred, reason: :shutting_down, parent_id: task.id, requested: false)
+      expect(Legion::Data::Model::Task.where(parent_id: task.id)).to be_empty
+      expect(integration).not_to have_received(:attach_task)
+      expect(receiver).to be_empty
+
+      client[:shutting_down] = false
+      2.times { described_class.new.poll(now: now) }
+      child = Legion::Data::Model::Task.first(parent_id: task.id)
+      expect(integration).to have_received(:attach_task).once.with(hash_including(signal_id: Legion::JSON.load(task.results)[:events].first[:number],
+                                                                                  task_id:   child.id))
+      expect(receiver.pop(timeout: 1)).to include(task_id: child.id, parent_id: task.id)
+      expect(receiver).to be_empty
+    end
+
+    it 'stops before the next parent without advancing past an unfinished page' do
+      first = completed_poll
+      completed_poll
+      allow(worker).to receive(:candidates).and_wrap_original do |fetch, **args|
+        fetch.call(**args).tap { client[:shutting_down] = true }
+      end
+      Legion::Settings.with_overlay(extensions: { tasker: { technical_recovery: { batch_size: 1 } } }) do
+        expect(worker.poll(clock: 1, now: now)).to include(status: :deferred, parent_id: first.id)
+        expect(integration).not_to have_received(:evaluate_relationship)
+        client[:shutting_down] = false
+        allow(worker).to receive(:candidates).and_call_original
+        worker.poll(clock: 61, now: now)
+        expect(receiver.pop(timeout: 1)).to include(parent_id: first.id)
+        expect(receiver).to be_empty
+      end
+    end
+
+    it 'keeps an unexpected unavailable integration visible outside shutdown' do
+      task = completed_poll
+      error = Legion::Extensions::Tasker::Helpers::TaskFinder::SynapseUnavailable.new('unavailable')
+      allow(integration).to receive(:attach_task).and_raise(error)
+      expect { worker.poll(now: now) }.to(raise_error { |raised| expect(raised).to equal(error) })
+      expect(Legion::Data::Model::Task.where(parent_id: task.id)).to be_empty
+      expect(receiver).to be_empty
+    end
+
+    it 'never converts an ambiguous publication to a retryable shutdown deferral' do
+      task = completed_poll
+      allow(Legion::Transport::Publisher).to receive(:publish) do
+        client[:shutting_down] = true
+        { accepted: false, status: :confirm_timeout }
+      end
+      expect { worker.poll(now: now) }.to raise_error(Legion::Transport::PublishRejected)
+      expect(Legion::Data::Model::Task.first(parent_id: task.id).status).to eq('task.queued')
+      client[:shutting_down] = false
+      described_class.new.poll(now: now + 60)
+      expect(Legion::Transport::Publisher).to have_received(:publish).once
+    end
+  end
+
   it 'does not revisit terminal or ambiguous queued children, other tenants, quiet polls or stale schedules' do
     completed_poll(age: 10)
     completed_poll(age: 90_000)

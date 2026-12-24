@@ -51,7 +51,9 @@ module Legion
             requested = !tasker_pending(now: now).empty?
             Legion::Extensions::Tasker::Transport::Messages::FetchDelayed.new.publish! if requested
             recovery = opts[:technical_recovery]
-            recovery.poll if recovery.is_a?(Legion::Extensions::Tasker::Helpers::TechnicalRecovery)
+            receipt = recovery.poll if recovery.is_a?(Legion::Extensions::Tasker::Helpers::TechnicalRecovery)
+            return receipt.merge(requested: requested) if receipt
+
             { success: true, requested: requested }
           end
 

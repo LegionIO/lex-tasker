@@ -50,9 +50,33 @@ module Legion
             # permanently displace newer eligible work.
             after = @cursor[:id] if @cursor && @cursor[:relationship] == @link[:id] && @cursor[:tenant] == @tenant
             rows = candidates(after: after, now: now)
+            rows.each do |row|
+              deferred = recover_row(row: row, now: now)
+              return deferred if deferred
+            end
+
             @cursor = { id: rows.last.id, tenant: @tenant, relationship: @link[:id] }.freeze if rows.size == @policy[:batch_size]
             @cursor = nil if rows.size < @policy[:batch_size]
-            rows.each { |row| recover(task: row.values, now: now) }
+            nil
+          end
+
+          def recover_row(row:, now:)
+            return defer_shutdown(parent_id: row.id) if Legion::Settings[:client][:shutting_down] == true
+            return if recover(task: row.values, now: now)
+
+            defer_shutdown(parent_id: row.id) if Legion::Settings[:client][:shutting_down] == true
+          rescue Legion::Extensions::Tasker::Helpers::TaskFinder::SynapseUnavailable => e
+            raise unless Legion::Settings[:client][:shutting_down] == true
+
+            # The reservation transaction has unwound. Leave the parent and
+            # its keyed evaluation available to the next recovery pass.
+            handle_exception(e, level: :warn, operation: :technical_recovery, parent_id: row.id, reason: :shutting_down)
+            defer_shutdown(parent_id: row.id)
+          end
+
+          def defer_shutdown(parent_id:)
+            log.info "Tasker technical recovery parent_id=#{parent_id} status=deferred reason=shutting_down"
+            { success: false, status: :deferred, reason: :shutting_down, parent_id: parent_id }
           end
 
           def active_link?
@@ -149,6 +173,7 @@ module Legion
             return unless child
 
             log.info "Tasker technical recovery parent_id=#{task[:id]} task_id=#{child[:task][:id]} created=#{child[:created]}"
+            true
           end
 
           def scheduled?(task:, repository:)

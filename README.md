@@ -106,6 +106,11 @@ signal without polling GitHub again. It can create a missing child or retry
 the same unpublished reservation. Idle polls, queued or terminal children
 and unrelated relationships are left alone.
 
+If shutdown interrupts a recovery page, the wake returns `status: :deferred`,
+`reason: :shutting_down` and the affected `parent_id`. The `requested` flag
+still describes the ordinary delayed queue. The next eligible wake rechecks
+the original receipt and reuses any existing signal or unpublished reservation.
+
 Use `extensions.tasker.technical_recovery` to tune this check. It runs on
 the first eligible wake and at most once per `interval_seconds` (default 60)
 per actor. Each pass examines up to `batch_size` candidates (10), with a

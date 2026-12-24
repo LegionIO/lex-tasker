@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.4.5] - 2026-12-24
+
+### Fixed
+- Report the affected parent when shutdown interrupts technical recovery. Retain the original receipt and any existing signal so the next eligible wake can finish the handoff once. Synapse failures during normal operation and publication errors still propagate.
+
 ## [0.4.4] - 2026-12-24
 
 ### Fixed
