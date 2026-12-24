@@ -160,10 +160,14 @@ module Legion
             false
           end
 
+          def tasker_measured?(relationship:)
+            %w[synapse_review technical_canary].include?(relationship[:relationship_type])
+          end
+
           def tasker_synapse_current?(task:, dispatch:)
             options = dispatch.fetch(:options)
             type = dispatch[:relationship_type]
-            measured = %w[synapse_review technical_canary].include?(type)
+            measured = tasker_measured?(relationship: dispatch)
             return false unless review_type_matches?(type: type, dispatch: dispatch, task: task)
             return true unless measured || (task[:parent_id] && options[:synapse_signal_id])
             return false unless options[:parent_id] == task[:parent_id] && options[:tenant_id] == task[:tenant_id]
@@ -280,9 +284,9 @@ module Legion
             restore_pending = true
             begin
               tasker_publish(type: type, options: dispatch.fetch(:options), attached: attached) do
-                # An unexpected exception once publication begins cannot prove
-                # the broker rejected this review.
-                restore_pending = false if dispatch[:relationship_type] == 'synapse_review'
+                # Interruption can occur after the broker has accepted the
+                # packet but before the owner receives its confirmation.
+                restore_pending = false if tasker_measured?(relationship: dispatch)
               end
               restore_pending = false
             rescue Legion::Transport::EncryptionNotReady, Legion::Transport::PayloadTooLarge, Legion::Transport::TenantQuota::QuotaExceededError => e
@@ -299,7 +303,7 @@ module Legion
           end
 
           def tasker_retryable_publication?(dispatch:, rejection:)
-            return true unless %w[technical_canary synapse_review].include?(dispatch[:relationship_type])
+            return true unless tasker_measured?(relationship: dispatch)
 
             # The evaluator or transport spool may already own this child.
             # Only a definite rejection permits another measured delivery.

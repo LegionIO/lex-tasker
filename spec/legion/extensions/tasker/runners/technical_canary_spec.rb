@@ -82,6 +82,19 @@ RSpec.describe Legion::Extensions::Tasker::Runners::CheckSubtask, 'measured tech
     expect(receiver).to be_empty
   end
 
+  it 'keeps a confirmed pre-publication failure retryable on the same child' do
+    Legion::Settings.with_overlay(transport: { messages: { encrypt: true } }, crypt: { cs_encrypt_ready: false }) do
+      expect { described_class.check_subtasks(**options) }.to raise_error(Legion::Transport::EncryptionNotReady)
+    end
+    child = Legion::Data::Model::Task.first(parent_id: parent.id)
+    expect(child.status).to eq('task.dispatching')
+    expect(receiver).to be_empty
+    expect(described_class.check_subtasks(**options)).to include(created: 0, task_ids: [child.id])
+    expect(receiver.pop(timeout: 1)).to include(task_id: child.id, args: result)
+    expect(integration).to have_received(:evaluate_relationship).once
+    expect(receiver).to be_empty
+  end
+
   it 'does not undo a result committed before the publisher reported a rejection' do
     allow(Legion::Transport::Publisher).to receive(:publish) do
       child = Legion::Data::Model::Task.first(parent_id: parent.id)

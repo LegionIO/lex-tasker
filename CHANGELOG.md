@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.4.9] - 2026-12-24
+
+### Fixed
+- Keep a GitHub evaluation queued if the worker is interrupted while awaiting publication confirmation. Recovery and parent redelivery preserve the original task and signal without sending a second packet. A verified pre-publication failure or definite broker rejection still permits retry.
+
 ## [0.4.8] - 2026-12-24
 
 ### Fixed

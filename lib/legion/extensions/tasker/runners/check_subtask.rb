@@ -160,10 +160,6 @@ module Legion
             end
           end
 
-          def tasker_measured?(relationship:)
-            %w[synapse_review technical_canary].include?(relationship[:relationship_type])
-          end
-
           def tasker_canary_ready?(relationship:, parent:, context:)
             return false unless relationship[:allow_new_chains] && relationship[:status] == 'active'
             return false unless context[:required_parent_status] == task_status(name: :completed) && !context[:gaia_private]

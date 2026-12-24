@@ -8,7 +8,7 @@ Task persistence and routing for [LegionIO](https://github.com/LegionIO/LegionIO
 gem install lex-tasker
 ```
 
-Version 0.4.8 requires `legion-settings >= 1.4.5`, `legion-data >= 1.11.0`, and released `legion-transport >= 1.4.32`. Actor mode requires Core to propagate persistence errors. Run Data migrations before starting Tasker. The framework discovers the extension's runners, queues, and actors automatically. The standalone lookup client does not require Core.
+Version 0.4.9 requires `legion-settings >= 1.4.5`, `legion-data >= 1.11.0`, and released `legion-transport >= 1.4.32`. Actor mode requires Core to propagate persistence errors. Run Data migrations before starting Tasker. The framework discovers the extension's runners, queues, and actors automatically. The standalone lookup client does not require Core.
 
 `LEGION_MODE=lite` uses in-process transport; Tasker still requires a real database. Lite mode is useful for integration tests but does not make the in-process broker durable.
 
@@ -91,9 +91,10 @@ For this route Tasker saves the immediate child and attaches its Synapse
 signal in one transaction. The initial `task.dispatching` status keeps older
 delayed workers from taking the child before that attachment commits.
 
-Tasker 0.4.4 retries the same evaluation after Transport reports
-`:unroutable` or `:nacked`. A confirmation timeout, a spooled message or an
-unspecified transport failure leaves the child in `task.queued`. Neither a
+Tasker retries the same evaluation after a confirmed pre-publication failure
+or when Transport reports `:unroutable` or `:nacked`. An interrupted publisher,
+a confirmation timeout, a spooled message or an uncertain transport failure
+leaves the child in `task.queued`. Neither a
 repeated parent notification nor scheduled recovery sends another copy.
 The original worker can still report its result. If no result arrives,
 check the child ID, signal and broker or spool records before intervening.
