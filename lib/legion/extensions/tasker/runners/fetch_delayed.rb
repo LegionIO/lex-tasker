@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'legion/extensions/tasker/helpers/task_finder'
+require 'legion/extensions/tasker/helpers/technical_recovery'
 require 'legion/extensions/tasker/transport/messages/fetch_delayed'
 
 module Legion
@@ -44,12 +45,14 @@ module Legion
             counts
           end
 
-          def push(now: Time.now, **)
+          def push(now: Time.now, **opts)
             return { success: false, requested: false, reason: :data_unavailable } unless data_connected?
-            return { success: true, requested: false } if tasker_pending(now: now).empty?
 
-            Legion::Extensions::Tasker::Transport::Messages::FetchDelayed.new.publish!
-            { success: true, requested: true }
+            requested = !tasker_pending(now: now).empty?
+            Legion::Extensions::Tasker::Transport::Messages::FetchDelayed.new.publish! if requested
+            recovery = opts[:technical_recovery]
+            recovery.poll if recovery.is_a?(Legion::Extensions::Tasker::Helpers::TechnicalRecovery)
+            { success: true, requested: requested }
           end
 
           private

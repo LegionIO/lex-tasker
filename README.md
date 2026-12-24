@@ -25,8 +25,8 @@ Before rolling back, stop workers and back up the database. A rollback can resto
 1. `check_subtasks` accepts the host's `result` and `original_args` alongside the existing `results` and `function_args` forms. Polls and untracked calls may omit `task_id`. A supplied ID must refer to a persisted parent.
 2. Tasker selects active relationships that permit the chain. It skips disabled and local-only actions and checks the depth and fanout limits before creating children.
 3. Each relationship and result has its own destination, original arguments and lineage. Ordinary relationships run conditions before transformations. A destination with neither stage receives its arguments directly. The registered runner routing key takes precedence over the legacy exchange and queue prefix.
-4. Each child starts as a delayed Task row with a stored `{ message_type:, options: }` envelope. An immediate child uses a zero delay. An eligible delivery changes the delayed status to the target stage before calling `publish!`. A competing delivery cannot publish the same pending task twice.
-5. On an attachment or publication error, Tasker restores the delayed status if the destination has not advanced and propagates the exception. A broker rejection can be retried by redelivery or the delayed poll. A stale update cannot rewind a completed task.
+4. Ordinary children start as delayed Task rows with a stored `{ message_type:, options: }` envelope. An immediate child uses a zero delay. The technical evaluation below reserves its immediate child in `task.dispatching`. Each delivery must claim the pending row before calling `publish!`, so competing workers cannot publish the same pending task twice.
+5. On an attachment or publication error, Tasker restores the previous pending status if the destination has not advanced and propagates the exception. A broker rejection can be retried by redelivery or the corresponding poll. A stale update cannot rewind a completed task.
 
 The database and broker operate independently. A crash between the status update and broker acceptance can leave a task queued. A lost acknowledgement after a successful send can cause a retry. Handlers that perform external effects still need idempotency.
 
@@ -75,11 +75,33 @@ It requires a completed source task with the same tenant and exactly one
 recorded event. Tasker sends the stored event to Eval only when Synapse
 admits it unchanged and supplies a signal. A missing integration, an idle
 poll or an altered receipt cannot dispatch an ordinary fallback job.
+If the receiving worker lacks Synapse 0.4.44 support, a valid check raises
+`SynapseUnavailable` for the subscription's bounded retry policy. All
+consumers must support the route before enabling it. Repeated failures can
+exhaust the broker's retries and send the original check to dead lettering.
 
 Use GitHub 0.3.10+, Eval 0.3.16+, Scheduler 0.4.2+ and Synapse 0.4.44+ for
 this workflow. Enable the source and evaluator in the host configuration,
 then inspect `legionio workflow github-eval --enable --dry-run` before
 activating. `--history` reports poll and evaluation jobs separately.
+
+For this route Tasker saves the immediate child and attaches its Synapse
+signal in one transaction. The initial `task.dispatching` status keeps older
+delayed workers from taking the child before that attachment commits.
+
+The existing delayed wakeup also checks for missing technical evaluations.
+It reads completed Scheduler occurrences for the configured tenant, active
+schedule version and enrollment. It reuses the original task receipt and
+signal without polling GitHub again. It can create a missing child or retry
+the same unpublished reservation. Idle polls, queued or terminal children
+and unrelated relationships are left alone.
+
+Use `extensions.tasker.technical_recovery` to tune this check. It runs on
+the first eligible wake and at most once per `interval_seconds` (default 60)
+per actor. Each pass examines up to `batch_size` candidates (10), with a
+`grace_seconds` delay (30) and a `max_age_seconds` window (86400). These
+are positive integers and the window must exceed the grace period. Set
+`enabled` to `false` to turn off recovery while retaining ordinary delayed work.
 
 ### Opt-in GAIA workflow review
 

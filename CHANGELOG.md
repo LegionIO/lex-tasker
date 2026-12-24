@@ -2,6 +2,11 @@
 
 ## [0.4.3] - 2026-12-24
 
+### Fixed
+- Return an eligible collector receipt to the subscription's bounded retry path when the worker lacks Synapse technical evaluation support. A replay uses the original event and task.
+- Reserve each immediate technical evaluation and attach its signal atomically before publishing. This keeps older delayed workers from taking an uncorrelated task.
+- Recover missing or unpublished evaluations from completed Scheduler occurrences on the existing delayed wakeup. Bound recovery by tenant, activation, schedule version, age and batch size. Keep queued and completed deliveries intact.
+
 ### Added
 - Admit a `technical_canary` child only for a completed, scoped collector task with a matching stored event and an enrolled Synapse signal. Recheck the relationship before delivery and retain the original evidence.
 

@@ -183,8 +183,16 @@ module Legion
             tasker_review_active?(task: task, trigger_id: options[:trigger_function_id])
           end
 
+          # A worker without Synapse 0.4.44 cannot consume the collector
+          # receipt. Let the subscription retry it on a compatible worker.
+          def tasker_require_canary!
+            return if defined?(Legion::Extensions::Synapse::Integration) && defined?(Legion::Extensions::Synapse::Helpers::TechnicalCanary)
+
+            raise SynapseUnavailable, 'Synapse technical evaluation unavailable'
+          end
+
           def tasker_canary_current?(parent:, task:, options:)
-            raise SynapseUnavailable, 'Synapse technical evaluation unavailable' unless defined?(Legion::Extensions::Synapse::Helpers::TechnicalCanary)
+            tasker_require_canary!
             return false unless tasker_parent_receipt?(parent: parent, trigger_id: options[:trigger_function_id],
                                                        tenant_id: task[:tenant_id], expected: options[:args])
 
@@ -213,17 +221,18 @@ module Legion
             cutoff && parent_id > cutoff
           end
 
-          def tasker_deliver(task:, dispatch:)
+          def tasker_deliver(task:, dispatch:, attached: false)
             model = Legion::Data::Model::Task
-            delayed = task_status(name: :delayed)
+            pending = task_status(name: :delayed)
+            pending = task_status(name: :dispatching) if dispatch[:relationship_type] == 'technical_canary' && task[:status] == task_status(name: :dispatching)
             unless tasker_synapse_current?(task: task, dispatch: dispatch)
-              model.where(id: task[:id], status: delayed).update(status: task_status(name: :blocked))
+              model.where(id: task[:id], status: pending).update(status: task_status(name: :blocked))
               log.warn("Tasker blocked stale Synapse delivery task_id=#{task[:id]} relationship_id=#{task[:relationship_id]}")
               return false
             end
             target = Legion::Data::Model::Function.where(id: task[:function_id], active: true, remote_invocable: true).first
             unless target && target.runner[:active] && target.runner.extension[:active]
-              model.where(id: task[:id], status: delayed).update(status: task_status(name: :blocked))
+              model.where(id: task[:id], status: pending).update(status: task_status(name: :blocked))
               log.warn("Tasker blocked unavailable destination task_id=#{task[:id]} function_id=#{task[:function_id]}")
               return false
             end
@@ -233,25 +242,25 @@ module Legion
             stage = { dynamic: :queued, subtask: :conditioner_queued, transform: :transformer_queued }.fetch(type)
             queued = task_status(name: stage)
             # A timer and a redelivered completion can both see the same pending task.
-            selection = { id: task[:id], status: delayed, cancelled_at: nil }
+            selection = { id: task[:id], status: pending, cancelled_at: nil }
             selection.merge!(task.slice(:parent_id, :relationship_id, :tenant_id)) if dispatch[:options][:synapse_signal_id] && task[:parent_id]
             return false if model.where(selection).update(status: queued).zero?
 
             begin
-              tasker_publish(type: type, options: dispatch.fetch(:options))
+              tasker_publish(type: type, options: dispatch.fetch(:options), attached: attached)
               delivered = true
             ensure
-              model.where(id: task[:id], status: queued).update(status: delayed) unless delivered
+              model.where(id: task[:id], status: queued).update(status: pending) unless delivered
             end
             true
           end
 
-          def tasker_publish(type:, options:)
+          def tasker_publish(type:, options:, attached:)
             if type == :subtask && !tasker_template_present?(template: options[:transformation], engine: options[:engine])
               options = options.except(:transformation)
             end
             klass = type == :dynamic ? Legion::Transport::Messages::Dynamic : Legion::Transport::Messages::SubTask
-            tasker_attach_synapse(options: options, task_id: options.fetch(:task_id))
+            tasker_attach_synapse(options: options, task_id: options.fetch(:task_id)) unless attached
             klass.new(**options.except(:synapse_signal_id)).publish!
           end
 

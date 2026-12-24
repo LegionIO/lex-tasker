@@ -24,6 +24,7 @@ module Legion
           options:                       {},
           delayed_poll_interval_seconds: 1,
           delayed_batch_size:            100,
+          technical_recovery:            { enabled: true, interval_seconds: 60, grace_seconds: 30, max_age_seconds: 86_400, batch_size: 10 },
           default_delay_seconds:         0,
           empty_templates:               ['', '{}', '[]', 'null'],
           execution:                     { max_depth: 100, max_fanout: 1000 },

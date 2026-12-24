@@ -30,6 +30,12 @@ RSpec.describe Legion::Extensions::Tasker::Runners::CheckSubtask, 'measured tech
   end
 
   it 'publishes only the stored receipt and uses the same child on redelivery' do
+    allow(integration).to receive(:attach_task) do |task_id:, **|
+      expect(Legion::Data::Model::Task[task_id].status).to eq('task.dispatching')
+      expect(Legion::Data::Model::Task.where(status: 'task.delayed')).to be_empty
+      expect(receiver).to be_empty
+      { success: true }
+    end
     first = described_class.check_subtasks(**options)
     expect(first).to include(created: 1)
     child = Legion::Data::Model::Task[first[:task_ids].first]
@@ -40,6 +46,13 @@ RSpec.describe Legion::Extensions::Tasker::Runners::CheckSubtask, 'measured tech
     expect(described_class.check_subtasks(**options)).to include(created: 0, task_ids: [child.id])
     expect(integration).to have_received(:evaluate_relationship).once
     expect(integration).to have_received(:attach_task).once
+    expect(receiver).to be_empty
+  end
+
+  it 'rolls back the immediate reservation if the signal could not be attached' do
+    allow(integration).to receive(:attach_task).and_raise(Sequel::Error, 'signal not claimed')
+    expect { described_class.check_subtasks(**options) }.to raise_error(Sequel::Error, 'signal not claimed')
+    expect(Legion::Data::Model::Task.where(parent_id: parent.id)).to be_empty
     expect(receiver).to be_empty
   end
 
@@ -58,9 +71,29 @@ RSpec.describe Legion::Extensions::Tasker::Runners::CheckSubtask, 'measured tech
       allow(integration).to receive(:evaluate_relationship).and_return(evaluation)
       expect(described_class.check_subtasks(**options)).to include(created: 0)
     end
-    hide_const('Legion::Extensions::Synapse::Integration')
-    expect(described_class.check_subtasks(**options)).to include(created: 0)
     expect(receiver).to be_empty
+  end
+
+  %w[Integration Helpers::TechnicalCanary].each do |component|
+    it "returns a valid check to the subscription for retry without Synapse #{component}" do
+      name = "Legion::Extensions::Synapse::#{component}"
+      original = Object.const_get(name, false)
+      hide_const(name)
+      expect(described_class.check_subtasks(**options.except(:required_parent_status))).to include(created: 0)
+      expect(described_class.check_subtasks(**options, result: result.merge(events: []))).to include(created: 0)
+      expect { described_class.check_subtasks(**options) }
+        .to raise_error(Legion::Extensions::Tasker::Helpers::TaskFinder::SynapseUnavailable)
+      expect(integration).not_to have_received(:evaluate_relationship)
+      expect(Legion::Data::Model::Task.where(parent_id: parent.id)).to be_empty
+      expect(receiver).to be_empty
+
+      stub_const(name, original)
+      expect(described_class.check_subtasks(**options)).to include(created: 1)
+      expect(described_class.check_subtasks(**options)).to include(created: 0)
+      expect(integration).to have_received(:evaluate_relationship).once
+      expect(receiver.pop(timeout: 2)).to include(parent_id: parent.id, args: result)
+      expect(receiver).to be_empty
+    end
   end
 
   it 'discards work if the parent receipt changes between evaluation and child creation' do
@@ -77,9 +110,11 @@ RSpec.describe Legion::Extensions::Tasker::Runners::CheckSubtask, 'measured tech
     @tasker_queues.first.unbind('example', routing_key: '#')
     expect { described_class.check_subtasks(**options) }.to raise_error(Legion::Transport::PublishRejected)
     child = Legion::Data::Model::Task.first(parent_id: parent.id)
+    expect(child.status).to eq('task.dispatching')
     @tasker_queues.first.bind('example', routing_key: '#')
     allow(wrapper).to receive(:status).and_return(success: true, enrolled: false)
     expect(Legion::Extensions::Tasker::Runners::FetchDelayed.fetch(now: child.created + 1)).to include(dispatched: 0)
+    expect(described_class.check_subtasks(**options)).to include(created: 0)
     expect(child.refresh.status).to eq('task.blocked')
     expect(receiver).to be_empty
   end

@@ -100,7 +100,7 @@ module Legion
             key = "task:#{parent[:id]}:relationship:#{relationship[:relationship_id]}:child:#{index}" if parent[:id]
             mismatch = parent[:id] && parent[:tenant_id] != context[:tenant_id]
             existing = tasker_existing_child(key: key) if key
-            return tasker_reuse_child(task: existing, mismatch: mismatch) if existing
+            return tasker_reuse_child(task: existing, mismatch: mismatch, type: relationship[:relationship_type]) if existing
 
             delay = tasker_delay_seconds(delay: relationship[:delay])
             input = tasker_relationship_input(relationship: relationship, parent: parent, result: result, context: context)
@@ -129,7 +129,7 @@ module Legion
             }
             values[:tenant_id] = parent[:tenant_id] if evaluation[:wrapped] && parent[:id]
             child = tasker_store_child(key: key, values: values, envelope: envelope, context: context, type: dispatch[:relationship_type])
-            tasker_deliver_child(**child) if child
+            tasker_deliver_child(**child, type: dispatch[:relationship_type]) if child
           end
 
           def tasker_relationships(trigger:, parent:, context:)
@@ -150,7 +150,6 @@ module Legion
           end
 
           def tasker_canary_ready?(relationship:, parent:, context:)
-            return false unless defined?(Legion::Extensions::Synapse::Helpers::TechnicalCanary)
             return false unless relationship[:allow_new_chains] && relationship[:status] == 'active'
             return false unless context[:required_parent_status] == task_status(name: :completed) && !context[:gaia_private]
 
@@ -189,6 +188,7 @@ module Legion
           def tasker_evaluate_synapse(relationship:, evaluation_key:, input:, mismatch:)
             # Synapse is an optional extension. Unwrapped relationships use the ordinary stages.
             measured = tasker_measured?(relationship: relationship)
+            tasker_require_canary! if relationship[:relationship_type] == 'technical_canary'
             return (measured ? nil : { wrapped: false }) unless defined?(Legion::Extensions::Synapse::Integration)
             return if mismatch && measured
 
@@ -254,23 +254,36 @@ module Legion
                 values[:idempotency_key] = model.idempotency_key_for(key)
               end
 
-              task = model.create(values)
-              tasker_attach_synapse(options: envelope, task_id: task.id) if delayed_signal
-              { created: true, task: task.values }
+              tasker_reserve_child(values: values, type: type, envelope: envelope, delayed_signal: delayed_signal)
             end
           end
 
-          def tasker_reuse_child(task:, mismatch:)
+          def tasker_reserve_child(values:, type:, envelope:, delayed_signal:)
+            canary = type == 'technical_canary'
+            # A legacy worker can create an unkeyed child for the same
+            # event while Synapse is evaluating the original receipt.
+            return if canary && Legion::Data::Model::Task.where(values.slice(:relationship_id, :parent_id)).any?
+
+            # Old delayed workers select every task.delayed row. An immediate
+            # canary must be correlated before another worker can observe it.
+            values[:status] = task_status(name: :dispatching) if canary
+            task = Legion::Data::Model::Task.create(values)
+            tasker_attach_synapse(options: envelope, task_id: task.id) if delayed_signal || canary
+            { created: true, task: task.values }
+          end
+
+          def tasker_reuse_child(task:, mismatch:, type:)
             if mismatch
               saved = tasker_stored_payload(task: task)
               return if saved.is_a?(Hash) && saved[:options].is_a?(Hash) && saved[:options][:synapse_signal_id]
             end
-            tasker_deliver_child(task: task, created: false)
+            tasker_deliver_child(task: task, created: false, type: type)
           end
 
-          def tasker_deliver_child(task:, created:)
-            if task[:status] == task_status(name: :delayed) && task[:task_delay]&.zero?
-              tasker_deliver(task: task, dispatch: tasker_dispatch_from_task(task: task))
+          def tasker_deliver_child(task:, created:, type:)
+            reserved = type == 'technical_canary' && task[:status] == task_status(name: :dispatching)
+            if (reserved || task[:status] == task_status(name: :delayed)) && task[:task_delay]&.zero?
+              tasker_deliver(task: task, dispatch: tasker_dispatch_from_task(task: task), attached: created && reserved)
             end
             { created: created, task: task }
           end
