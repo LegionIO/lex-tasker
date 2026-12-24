@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.4.4] - 2026-12-24
+
+### Fixed
+- Keep a technical evaluation queued when Transport cannot confirm delivery or has spooled the message. Repeated parent notifications and scheduled recovery reuse the existing child without sending it again. A definite routing rejection or negative acknowledgement still permits a retry with the same signal.
+
 ## [0.4.3] - 2026-12-24
 
 ### Fixed

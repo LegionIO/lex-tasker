@@ -163,6 +163,21 @@ RSpec.describe Legion::Extensions::Tasker::Helpers::TechnicalRecovery do
     expect(receiver).to be_empty
   end
 
+  it 'does not send the same child again when the message arrived but its confirmation timed out' do
+    task = completed_poll
+    allow(Legion::Transport::Publisher).to receive(:publish).and_wrap_original do |publish, **args|
+      publish.call(**args).merge(accepted: false, status: :confirm_timeout)
+    end
+    expect { described_class.new.poll(now: now) }.to raise_error(Legion::Transport::PublishRejected, /confirm_timeout/)
+    child = Legion::Data::Model::Task.first(parent_id: task.id)
+    expect(receiver.pop(timeout: 1)).to include(task_id: child.id, parent_id: task.id)
+    described_class.new.poll(now: now + 60)
+    expect(child.refresh.status).to eq('task.queued')
+    expect(Legion::Transport::Publisher).to have_received(:publish).once
+    expect(integration).to have_received(:attach_task).once
+    expect(receiver).to be_empty
+  end
+
   it 'does not duplicate an unkeyed child a legacy consumer created during evaluation' do
     task = completed_poll
     allow(integration).to receive(:evaluate_relationship) do |payload:, **|

@@ -46,6 +46,18 @@ RSpec.describe Legion::Extensions::Tasker::Runners::CheckSubtask do
                                principal_id: 'principal', tenant_id: 'tenant', schema: { value: 'integer' }, engine_options: { strict: true })
   end
 
+  it 'preserves ordinary relationship retry behavior on a confirmation timeout' do
+    fixture = seed_relationship
+    input = completion_options(fixture: fixture)
+    allow(Legion::Transport::Publisher).to receive(:publish).and_return(accepted: false, status: :confirm_timeout)
+    expect { runner.check_subtasks(**input) }.to raise_error(Legion::Transport::PublishRejected, /confirm_timeout/)
+    child = Legion::Data::Model::Task.first(parent_id: fixture[:parent][:id])
+    expect(child.status).to eq('task.delayed')
+    allow(Legion::Transport::Publisher).to receive(:publish).and_call_original
+    expect(runner.check_subtasks(**input)).to include(created: 0, task_ids: [child.id])
+    expect(@received.pop(timeout: 1)).to include(task_id: child.id)
+  end
+
   it 'routes a short explicit transformation to the transformer stage' do
     fixture = seed_relationship(engine: 'erb', transformation: '{}')
     result = runner.check_subtasks(**completion_options(fixture: fixture))

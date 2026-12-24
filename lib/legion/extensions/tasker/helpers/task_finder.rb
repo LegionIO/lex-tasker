@@ -261,13 +261,25 @@ module Legion
             selection.merge!(task.slice(:parent_id, :relationship_id, :tenant_id)) if dispatch[:options][:synapse_signal_id] && task[:parent_id]
             return false if model.where(selection).update(status: queued).zero?
 
+            restore_pending = true
             begin
               tasker_publish(type: type, options: dispatch.fetch(:options), attached: attached)
-              delivered = true
+              restore_pending = false
+            rescue Legion::Transport::PublishRejected => e
+              restore_pending = tasker_retryable_publication?(dispatch: dispatch, rejection: e)
+              raise
             ensure
-              model.where(id: task[:id], status: queued).update(status: pending) unless delivered
+              model.where(id: task[:id], status: queued).update(status: pending) if restore_pending
             end
             true
+          end
+
+          def tasker_retryable_publication?(dispatch:, rejection:)
+            return true unless dispatch[:relationship_type] == 'technical_canary'
+
+            # The evaluator or transport spool may already own this child.
+            # Only a definite rejection permits another technical delivery.
+            %i[unroutable nacked].include?(rejection.result[:status])
           end
 
           def tasker_publish(type:, options:, attached:)

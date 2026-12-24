@@ -8,7 +8,7 @@ Task persistence and routing for [LegionIO](https://github.com/LegionIO/LegionIO
 gem install lex-tasker
 ```
 
-Version 0.4.3 requires `legion-settings >= 1.4.5`, `legion-data >= 1.11.0`, and released `legion-transport >= 1.4.32`. Actor mode requires Core to propagate persistence errors. Run Data migrations before starting Tasker. The framework discovers the extension's runners, queues, and actors automatically. The standalone lookup client does not require Core.
+Version 0.4.4 requires `legion-settings >= 1.4.5`, `legion-data >= 1.11.0`, and released `legion-transport >= 1.4.32`. Actor mode requires Core to propagate persistence errors. Run Data migrations before starting Tasker. The framework discovers the extension's runners, queues, and actors automatically. The standalone lookup client does not require Core.
 
 `LEGION_MODE=lite` uses in-process transport; Tasker still requires a real database. Lite mode is useful for integration tests but does not make the in-process broker durable.
 
@@ -26,9 +26,9 @@ Before rolling back, stop workers and back up the database. A rollback can resto
 2. Tasker selects active relationships that permit the chain. It skips disabled and local-only actions and checks the depth and fanout limits before creating children.
 3. Each relationship and result has its own destination, original arguments and lineage. Ordinary relationships run conditions before transformations. A destination with neither stage receives its arguments directly. The registered runner routing key takes precedence over the legacy exchange and queue prefix.
 4. Ordinary children start as delayed Task rows with a stored `{ message_type:, options: }` envelope. An immediate child uses a zero delay. The technical evaluation below reserves its immediate child in `task.dispatching`. Each delivery must claim the pending row before calling `publish!`, so competing workers cannot publish the same pending task twice.
-5. On an attachment or publication error, Tasker restores the previous pending status if the destination has not advanced and propagates the exception. A broker rejection can be retried by redelivery or the corresponding poll. A stale update cannot rewind a completed task.
+5. Tasker propagates attachment and publication errors. Ordinary deliveries return to their previous pending status if the destination has not advanced. [Technical evaluations](#independent-technical-evaluations) keep their claim when delivery is uncertain. A stale update cannot rewind a completed task.
 
-The database and broker operate independently. A crash between the status update and broker acceptance can leave a task queued. A lost acknowledgement after a successful send can cause a retry. Handlers that perform external effects still need idempotency.
+The database and broker operate independently. A crash between the status update and broker acceptance can leave a task queued. Handlers that perform external effects still need idempotency.
 
 The periodic wakeup and delayed fetch share a database query for eligible tasks. Future children wait without loading their payloads into Ruby. A cancellation or an expired parent can end the wait early. The worker checks the stored delay and deadlines again before delivery.
 
@@ -90,6 +90,14 @@ activating. `--history` reports poll and evaluation jobs separately.
 For this route Tasker saves the immediate child and attaches its Synapse
 signal in one transaction. The initial `task.dispatching` status keeps older
 delayed workers from taking the child before that attachment commits.
+
+Tasker 0.4.4 retries the same evaluation after Transport reports
+`:unroutable` or `:nacked`. A confirmation timeout, a spooled message or an
+unspecified transport failure leaves the child in `task.queued`. Neither a
+repeated parent notification nor scheduled recovery sends another copy.
+The original worker can still report its result. If no result arrives,
+check the child ID, signal and broker or spool records before intervening.
+Queued status alone cannot establish that Eval ran.
 
 The existing delayed wakeup also checks for missing technical evaluations.
 It reads completed Scheduler occurrences for the configured tenant, active

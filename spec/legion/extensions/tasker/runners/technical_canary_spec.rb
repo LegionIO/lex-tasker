@@ -3,6 +3,7 @@
 require 'spec_helper'
 require 'legion/extensions/tasker/runners/check_subtask'
 require 'legion/extensions/tasker/runners/fetch_delayed'
+require 'legion/extensions/tasker/runners/updater'
 
 RSpec.describe Legion::Extensions::Tasker::Runners::CheckSubtask, 'measured technical deliveries' do
   let(:integration) { double('SynapseIntegration') }
@@ -54,6 +55,82 @@ RSpec.describe Legion::Extensions::Tasker::Runners::CheckSubtask, 'measured tech
     expect { described_class.check_subtasks(**options) }.to raise_error(Sequel::Error, 'signal not claimed')
     expect(Legion::Data::Model::Task.where(parent_id: parent.id)).to be_empty
     expect(receiver).to be_empty
+  end
+
+  %i[failed spooled unknown].each do |status|
+    it "does not republish a technical child on a repeated completion after #{status}" do
+      allow(Legion::Transport::Publisher).to receive(:publish).and_return(accepted: false, status: status)
+      expect { described_class.check_subtasks(**options) }.to raise_error(Legion::Transport::PublishRejected, /#{status}/)
+      child = Legion::Data::Model::Task.first(parent_id: parent.id)
+      expect(child.status).to eq('task.queued')
+      expect(described_class.check_subtasks(**options)).to include(created: 0, task_ids: [child.id])
+      expect(Legion::Transport::Publisher).to have_received(:publish).once
+      expect(integration).to have_received(:attach_task).once
+    end
+  end
+
+  it 'reuses the reservation and signal after a negative broker acknowledgement' do
+    allow(Legion::Transport::Publisher).to receive(:publish).and_return(accepted: false, status: :nacked)
+    expect { described_class.check_subtasks(**options) }.to raise_error(Legion::Transport::PublishRejected, /nacked/)
+    child = Legion::Data::Model::Task.first(parent_id: parent.id)
+    expect(child.status).to eq('task.dispatching')
+    allow(Legion::Transport::Publisher).to receive(:publish).and_call_original
+    expect(described_class.check_subtasks(**options)).to include(created: 0, task_ids: [child.id])
+    expect(receiver.pop(timeout: 1)).to include(task_id: child.id, args: result)
+    expect(child.refresh.status).to eq('task.queued')
+    expect(integration).to have_received(:evaluate_relationship).once
+    expect(receiver).to be_empty
+  end
+
+  it 'does not undo a result committed before the publisher reported a rejection' do
+    allow(Legion::Transport::Publisher).to receive(:publish) do
+      child = Legion::Data::Model::Task.first(parent_id: parent.id)
+      Legion::Extensions::Tasker::Runners::Updater.update_status(task_id: child.id, status: 'task.completed')
+      { accepted: false, status: :unroutable }
+    end
+    expect { described_class.check_subtasks(**options) }.to raise_error(Legion::Transport::PublishRejected, /unroutable/)
+    child = Legion::Data::Model::Task.first(parent_id: parent.id)
+    expect(child.status).to eq('task.completed')
+    expect(described_class.check_subtasks(**options)).to include(created: 0, task_ids: [child.id])
+    expect(Legion::Transport::Publisher).to have_received(:publish).once
+  end
+
+  it 'preserves one delivery through concurrent checks, a lost confirmation and a late result', :concurrent_dispatch do
+    release = Queue.new
+    input = options
+    allow(Legion::Transport::Publisher).to receive(:publish).and_wrap_original do |publish, **args|
+      sent = publish.call(**args)
+      raise 'publication stalled' unless release.pop(timeout: 5)
+
+      sent.merge(accepted: false, status: :confirm_timeout)
+    end
+    worker = Thread.new do
+      Legion::Settings.with_overlay(data: { connected: true }, transport: { messages: { encrypt: false } }) do
+        expect { described_class.check_subtasks(**input) }.to raise_error(Legion::Transport::PublishRejected, /confirm_timeout/)
+      end
+    end
+    message = receiver.pop(timeout: 3)
+    expect(message).to include(parent_id: parent.id, args: result)
+    child = Legion::Data::Model::Task[message.fetch(:task_id)]
+    expect(described_class.check_subtasks(**input)).to include(created: 0, task_ids: [child.id])
+    release << true
+    worker.value
+    expect(child.refresh.status).to eq('task.queued')
+    expect(described_class.check_subtasks(**input)).to include(created: 0, task_ids: [child.id])
+    expect(Legion::Extensions::Tasker::Runners::Updater.update_status(task_id: child.id, status: 'task.completed')).to include(changed: true)
+    expect(described_class.check_subtasks(**input)).to include(created: 0, task_ids: [child.id])
+    expect(child.refresh.status).to eq('task.completed')
+    expect(integration).to have_received(:attach_task).once
+    expect(Legion::Transport::Publisher).to have_received(:publish).once
+    expect(receiver).to be_empty
+  ensure
+    release << true
+    worker&.join
+    extension_id = fixture[:trigger].runner[:extension_id]
+    Legion::Data::Model::Task.where(parent_id: parent.id).delete
+    parent.delete
+    relationship.delete
+    Legion::Data::Model::Extension.where(id: extension_id).delete
   end
 
   it 'ignores polls, mismatched receipts, private or empty work before creating a signal' do
