@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.4.6] - 2026-12-24
+
+### Fixed
+- Recover missing GAIA reviews from eligible, committed Executive receipts on the existing delayed wake. Recheck enrollment, activation, tenant and destination before creating one status-only child and attaching its signal. Preserve unrelated relationships and any existing delivery.
+- Keep a review queued after an uncertain publication. A definite rejection can retry through the delayed worker, which revalidates the recovered review against the current route and original signal.
+
 ## [0.4.5] - 2026-12-24
 
 ### Fixed

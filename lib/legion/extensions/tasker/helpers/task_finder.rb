@@ -2,6 +2,7 @@
 
 require 'legion/extensions/tasker'
 require 'legion/extensions/tasker/helpers/delayed_dispatch'
+require 'legion/extensions/tasker/helpers/review_route'
 require 'legion/data'
 require 'legion/transport'
 require 'legion/transport/messages/dynamic'
@@ -17,6 +18,7 @@ module Legion
           class SynapseUnavailable < RuntimeError; end
 
           include Legion::Extensions::Tasker::Helpers::DelayedDispatch
+          include Legion::Extensions::Tasker::Helpers::ReviewRoute
           include Legion::Logging::Helper
           include Legion::Transport::Task::Protocol::Helper
           include Legion::JSON::Helper
@@ -162,12 +164,16 @@ module Legion
             options = dispatch.fetch(:options)
             type = dispatch[:relationship_type]
             measured = %w[synapse_review technical_canary].include?(type)
-            return true unless measured || (task[:parent_id] && options[:synapse_signal_id])
+            return true unless measured || dispatch.key?(:review_recovery) || (task[:parent_id] && options[:synapse_signal_id])
             return false unless options[:parent_id] == task[:parent_id] && options[:tenant_id] == task[:tenant_id]
             return false unless options[:relationship_id] == task[:relationship_id]
 
             parent = Legion::Data::Model::Task[task[:parent_id]]
             return false unless parent && parent[:tenant_id] == task[:tenant_id]
+
+            if dispatch.key?(:review_recovery) && !(type == 'synapse_review' && recovered_review_current?(task: task, dispatch: dispatch, options: options))
+              return false
+            end
 
             !measured || tasker_measured_current?(type: type, parent: parent.values, task: task, options: options)
           end
@@ -229,6 +235,7 @@ module Legion
             unless defined?(Legion::Extensions::Synapse::Helpers::RelationshipWrapper.review_cutoff) && tasker_synapse_available?
               raise SynapseUnavailable, 'Synapse review activation check unavailable' if pending
 
+              log.debug { "action=review_handoff status=skipped reason=activation_unavailable parent_id=#{parent_id}" }
               return false
             end
 
@@ -275,10 +282,10 @@ module Legion
           end
 
           def tasker_retryable_publication?(dispatch:, rejection:)
-            return true unless dispatch[:relationship_type] == 'technical_canary'
+            return true unless %w[technical_canary synapse_review].include?(dispatch[:relationship_type])
 
             # The evaluator or transport spool may already own this child.
-            # Only a definite rejection permits another technical delivery.
+            # Only a definite rejection permits another measured delivery.
             %i[unroutable nacked].include?(rejection.result[:status])
           end
 

@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'legion/extensions/tasker/runners/check_subtask'
+require 'legion/extensions/tasker/helpers/review_recovery'
 require 'legion/settings/helper'
 
 module Legion
@@ -12,8 +13,15 @@ module Legion
         class TechnicalRecovery
           include Legion::Settings::Helper
           include Legion::Extensions::Tasker::Runners::CheckSubtask
+          include Legion::Extensions::Tasker::Helpers::ReviewRecovery
 
           def poll(now: Time.now, clock: ::Process.clock_gettime(::Process::CLOCK_MONOTONIC), **)
+            poll_technical(now: now, clock: clock) || poll_reviews(now: now, clock: clock)
+          end
+
+          private
+
+          def poll_technical(now:, clock:)
             return if @due && @due > clock
 
             # Recovery is optional on a Tasker-only host. Its absence must
@@ -30,8 +38,6 @@ module Legion
             @due = clock + @policy[:interval_seconds]
             scan(now: now)
           end
-
-          private
 
           def validate_policy!
             %i[interval_seconds grace_seconds max_age_seconds batch_size].each do |key|
@@ -62,7 +68,9 @@ module Legion
 
           def recover_row(row:, now:)
             return defer_shutdown(parent_id: row.id) if Legion::Settings[:client][:shutting_down] == true
-            return if recover(task: row.values, now: now)
+
+            recovered = block_given? ? yield : recover(task: row.values, now: now)
+            return if recovered
 
             defer_shutdown(parent_id: row.id) if Legion::Settings[:client][:shutting_down] == true
           rescue Legion::Extensions::Tasker::Helpers::TaskFinder::SynapseUnavailable => e

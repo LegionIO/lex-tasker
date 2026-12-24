@@ -127,7 +127,7 @@ no host registry.
 
 ### Opt-in GAIA workflow review
 
-Install Tasker 0.4.2 or later and Synapse 0.4.43 or later on all workers
+Install Tasker 0.4.6 or later and Synapse 0.4.43 or later on all workers
 that process this relationship. The host and Executive must support saving
 the declared `success` and `status` outputs of `Goals#advance`.
 Use the host’s `legionio workflow gaia-review --status` and
@@ -153,11 +153,34 @@ Synapse validates the enrolled relationship and returns a correlated signal.
 Tasker sends `{ status: 'ready' }` to `GaiaReport#review_workflow` with the
 task lineage. Original arguments, prompts, drafts and other result fields
 stay out of the review. An unavailable or unwrapped Synapse cannot fall back
-to ordinary dispatch for this type. A rejected publication retains the child
-for Tasker’s normal delayed worker. Before retrying, Tasker checks the parent
-receipt, tenant and active relationship again. A stale review becomes
+to ordinary dispatch for this type. A definite rejection retains the child
+for Tasker’s normal delayed worker. An uncertain publication stays queued.
+Before retrying, Tasker checks the parent receipt, tenant and active
+relationship again. A stale review becomes
 `task.blocked`. A confirmed child supplies a report, and an empty history
 yields no measurements.
+
+### Recovering a missing review
+
+A worker without Synapse can acknowledge the parent while other relationships
+continue. Starting in 0.4.6, the existing delayed wake checks for missing
+reviews using `extensions.tasker.technical_recovery`. The review and GitHub
+scans have separate cursors and share the same limits. Each scan examines
+up to ten candidates every 60 seconds by default.
+
+**Enabling this version can recover earlier eligible work.** Recovery needs
+Synapse 0.4.44 or later to verify the activation boundary. The default
+window covers the last 24 hours with a 30-second grace period. Recovery
+requires a current enrollment, an explicit activation boundary, the same
+tenant and a completed root task with the exact stored ready receipt. A
+prior child or an already claimed signal prevents a second handoff. The
+review scan never reruns the Executive or any sibling relationship.
+
+The wake reports `review_recovery` counts for examined, created and skipped
+parents when a page has candidates. Check `action=review_recovery` in the
+logs. Creation alone earns no credit. Use
+`legionio workflow gaia-review --history` to inspect completed reports
+and whether they found evidence.
 
 ## Runner and actor reference
 
