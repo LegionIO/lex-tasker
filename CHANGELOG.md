@@ -1,5 +1,89 @@
 # Changelog
 
+## [0.4.10] - 2026-12-26
+
+### Fixed
+- Preserve relationship delays for recovery-created workflow review children.
+- Require legion-data 1.11.7 for Task status APIs.
+
+## [0.4.9] - 2026-12-24
+
+### Fixed
+- Keep a GitHub evaluation queued if the worker is interrupted while awaiting publication confirmation. Recovery and parent redelivery preserve the original task and signal without sending a second packet. A verified pre-publication failure or definite broker rejection still permits retry.
+
+## [0.4.8] - 2026-12-24
+
+### Fixed
+- Keep `generate_task_id` available to the TaskManager subscription and Ruby callers without registering it as a new runner function, HTTP route or tool. Preserve stored JSON and delay handling.
+
+## [0.4.7] - 2026-12-24
+
+### Fixed
+- Reserve immediate GAIA reviews and attach the signal before publishing. Older delayed workers can no longer send the same task without its ready status or parent.
+- Let the owning worker resume a confirmed unsent review after checking the original receipt, activation, destination and signal. Keep uncertain publications queued and preserve unrelated delayed jobs.
+- Require a matching runner outcome before a remote completion can finalize a workflow review. A bare completion from an older worker cannot turn a skipped review into a success.
+
+## [0.4.6] - 2026-12-24
+
+### Fixed
+- Recover missing GAIA reviews from eligible, committed Executive receipts on the existing delayed wake. Recheck enrollment, activation, tenant and destination before creating one status-only child and attaching its signal. Preserve unrelated relationships and any existing delivery.
+- Keep a review queued after an uncertain publication. A definite rejection can retry through the delayed worker, which revalidates the recovered review against the current route and original signal.
+
+## [0.4.5] - 2026-12-24
+
+### Fixed
+- Report the affected parent when shutdown interrupts technical recovery. Retain the original receipt and any existing signal so the next eligible wake can finish the handoff once. Synapse failures during normal operation and publication errors still propagate.
+
+## [0.4.4] - 2026-12-24
+
+### Fixed
+- Keep a technical evaluation queued when Transport cannot confirm delivery or has spooled the message. Repeated parent notifications and scheduled recovery reuse the existing child without sending it again. A definite routing rejection or negative acknowledgement still permits a retry with the same signal.
+
+## [0.4.3] - 2026-12-24
+
+### Fixed
+- Respect active Synapse and Scheduler bindings after a role change. Earlier loaded constants cannot redirect current jobs into retired stores. Keep correlated deliveries pending while independent work proceeds.
+- Check supplied tenant, execution token and attempt on `task.running` updates. Guard the write against concurrent changes to execution identity.
+- Return an eligible collector receipt to the subscription's bounded retry path when the worker lacks Synapse technical evaluation support. A replay uses the original event and task.
+- Reserve each immediate technical evaluation and attach its signal atomically before publishing. This keeps older delayed workers from taking an uncorrelated task.
+- Recover missing or unpublished evaluations from completed Scheduler occurrences on the existing delayed wakeup. Bound recovery by tenant, activation, schedule version, age and batch size. Keep queued and completed deliveries intact.
+
+### Added
+- Admit a `technical_canary` child only for a completed, scoped collector task with a matching stored event and an enrolled Synapse signal. Recheck the relationship before delivery and retain the original evidence.
+
+## [0.4.2] - 2026-12-23
+
+### Added
+- Reuse a single child for an explicitly enrolled `synapse_review` relationship when the tracked parent's stored receipt confirms a successful ready result. Recheck the receipt, tenant and active relationship before retrying delivery.
+- Send only the ready status as review input. Keep prompts, source arguments and unrelated result fields out of review messages and stored child payloads. Existing relationship types retain their input and routing contracts.
+
+### Fixed
+- Keep unrelated delayed deliveries moving when a worker lacks the optional Synapse integration or review activation check. Preserve the pending child and re-raise the original failure after the batch.
+- Check the review relationship’s activation boundary before evaluation, insertion and delayed delivery. A later enable cannot admit work that started while the link was disabled.
+- Persist the parent tenant on tracked Synapse children so confirmed deliveries appear in the correct workflow history. Reject conflicting completion scopes and block retries after a stored scope changes.
+
+## [0.4.1] - 2026-12-23
+
+### Added
+- Honor `required_parent_status: 'task.completed'` on tracked checks. Ask the subscription to retry early checks. Compare stored public relationship results before evaluation and child creation. Preserve unmarked deliveries and polls.
+- Validate optional `runner_outcome` metadata against the task's registered function and runner. Report the persisted status to the host only after a successful commit. Ignore duplicates and stale execution tokens.
+- Evaluate opted-in Synapse relationships before creating children. Keep accepted signal IDs with delayed work, attach each signal to the target task before publication and leave downstream outcome recording to Synapse (LegionIO/lex-synapse#18).
+- Pass the original runner arguments and a stable evaluation key for each tracked relationship result so Synapse can identify repeats before a child exists.
+
+### Fixed
+- Restore the published client lookup names, injected model namespace, direct transport require paths and housekeeping `age:` units. Keep `age_seconds:` for callers using seconds.
+- Load the five task subscriptions on the standard actor DSL. Accept untracked poll results, symbol function names and the runner's original arguments. Respect registered routing keys and keep disabled and local-only actions off the broker.
+- Reuse stored children on redelivery, guard concurrent publication and retry failed handoffs with the same task ID and signal. Preserve terminal results when stale status updates arrive.
+- Check for due work before sending confirmed delayed wakeups. Honor stored deadlines, CLI argument-only tasks and historical relationship snapshots.
+- Select due children and cancelled or expired parents in a single query so a backlog of future work no longer causes a lookup for every parent.
+- Attach a delayed Synapse signal when creating its child so a cancellation, expiry or blocked destination can be reconciled before first delivery. Verify the same attachment again before publishing.
+- Ignore late completions for skipped, cancelled and other unsuccessful terminal parents. Check the parent before evaluation and again at child creation. Keep cancellation markers and finalized task values intact on late updates.
+- Preserve tasks referenced by schedule logs or occurrences. Apply the purge limit after removing these tasks from consideration.
+- Keep migration numbers 001 and 002. Verify delayed envelopes without rewriting stored tasks and preserve guarded rollback for previously converted records.
+
+### Changed
+- Use the published Data task model and Transport task protocol. Remove the dependency on unreleased execution leases, dispatch tables and companion CI pins.
+
 ## [0.4.0] - 2026-10-30
 
 ### Added

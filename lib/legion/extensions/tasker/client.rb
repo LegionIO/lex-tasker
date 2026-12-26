@@ -9,8 +9,12 @@ module Legion
         include Legion::Settings::Helper
         include Legion::Extensions::Tasker::Helpers::TaskFinder
 
-        def initialize
-          Legion::Settings.loader.load_module_default(extensions: { tasker: Legion::Extensions::Tasker.default_settings })
+        def initialize(data_model: nil, **)
+          @data_model = data_model
+        end
+
+        def models_class
+          tasker_models
         end
 
         def segments

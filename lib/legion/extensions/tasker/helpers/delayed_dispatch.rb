@@ -1,0 +1,83 @@
+# frozen_string_literal: true
+
+module Legion
+  module Extensions
+    module Tasker
+      module Helpers
+        module DelayedDispatch
+          private
+
+          def tasker_stored_payload(task:)
+            payload = task[:payload]
+            payload.is_a?(String) ? json_load(payload) : payload
+          end
+
+          def tasker_stored_delay(task:, payload:)
+            delays = [task[:task_delay]]
+            delays << payload[:delay] if payload.is_a?(Hash) && !payload.key?(:options)
+            delays.compact.map { |delay| tasker_delay_seconds(delay: delay) }.max || tasker_delay_seconds(delay: nil)
+          end
+
+          def tasker_dispatch_from_task(task:, payload: tasker_stored_payload(task: task))
+            if payload.is_a?(Hash) && payload[:options].is_a?(Hash)
+              # 0.4.0 envelopes can also carry an event key. Only the message goes to Transport.
+              dispatch = payload.slice(:relationship_type, :review_recovery, :review_cutoff)
+              return dispatch.merge(message_type: payload.fetch(:message_type), options: payload[:options].merge(task_id: task[:id]))
+            end
+
+            envelope = if task[:relationship_id] || (payload.is_a?(Hash) && payload.key?(:runner_routing_key))
+                         tasker_historical_child(task: task, snapshot: payload)
+                       else
+                         tasker_delayed_invocation(task: task, payload: payload)
+                       end
+            stage = tasker_stage(envelope: envelope)
+            { message_type: stage[:message_type], options: envelope.merge(routing_key: stage[:routing_key]) }
+          end
+
+          def tasker_historical_child(task:, snapshot:)
+            raise ArgumentError, "task #{task[:id]} has no stored dispatch envelope" unless snapshot.is_a?(Hash)
+
+            %i[function runner_class runner_routing_key].each do |field|
+              raise ArgumentError, "task #{task[:id]} missing historical #{field}" if snapshot[field].to_s.strip.empty?
+            end
+            raise ArgumentError, "task #{task[:id]} has conflicting target IDs" if snapshot[:function_id] && snapshot[:function_id] != task[:function_id]
+
+            parent = snapshot.fetch(:payload)
+            raise ArgumentError, "task #{task[:id]} has invalid parent arguments" unless parent.is_a?(Hash)
+
+            metadata = parent.slice(*Legion::Transport::Task::Protocol::METADATA_FIELDS).except(:message_id)
+            rules = snapshot.fetch_values(:conditions, :transformation)
+            envelope = metadata.merge(snapshot.slice(*Legion::Transport::Task::Protocol::METADATA_FIELDS, :results, :runner_id))
+            envelope[:conditions], envelope[:transformation] = rules
+            original = snapshot[:function_args] || parent[:original_args] || parent[:function_args] || parent.fetch(:args, {})
+            original = json_load(original) if original.is_a?(String)
+            raise ArgumentError, "task #{task[:id]} has invalid function_args" unless original.is_a?(Hash)
+
+            results = snapshot.fetch(:results)
+            envelope.merge!(task.slice(:relationship_id, :function_id, :parent_id, :master_id))
+            envelope.merge(task_id: task[:id], function_args: original, args: results.is_a?(Hash) ? results : original,
+                           depth: snapshot.fetch(:depth, task[:depth]))
+          end
+
+          def tasker_delayed_invocation(task:, payload:)
+            # CLI jobs have no relationship snapshot. The target is the registered function.
+            function = Legion::Data::Model::Function[task[:function_id]]
+            raise ArgumentError, "task #{task[:id]} missing delayed function" unless function
+
+            runner = function.runner
+            target = runner.values.merge(exchange: runner.extension[:exchange])
+            route = tasker_target_route(target: target, function: function[:name])
+            args = task[:function_args] || payload || {}
+            args = json_load(args) if args.is_a?(String)
+            raise ArgumentError, "task #{task[:id]} has invalid function_args" unless args.is_a?(Hash)
+
+            task.slice(:function_id, :parent_id, :master_id, :depth, :tenant_id).compact.merge(
+              task_id: task[:id], runner_id: runner.id, runner_class: runner[:namespace], runner_routing_key: route,
+              function: function[:name], args: args, function_args: args
+            )
+          end
+        end
+      end
+    end
+  end
+end
