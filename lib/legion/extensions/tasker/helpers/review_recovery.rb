@@ -120,6 +120,7 @@ module Legion
 
           def tasker_deliver_child(task:, created:, type:)
             return super unless type == 'synapse_review'
+            return super unless task[:task_delay]&.zero?
             return unless created
             return if Legion::Settings[:client][:shutting_down] == true
 

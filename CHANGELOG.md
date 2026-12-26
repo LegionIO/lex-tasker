@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.4.10] - 2026-12-26
+
+### Fixed
+- Preserve relationship delays for recovery-created workflow review children.
+- Require legion-data 1.11.7 for Task status APIs.
+
 ## [0.4.9] - 2026-12-24
 
 ### Fixed

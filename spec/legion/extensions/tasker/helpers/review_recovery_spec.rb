@@ -99,7 +99,7 @@ RSpec.describe Legion::Extensions::Tasker::Helpers::TechnicalRecovery, 'workflow
     actor = Legion::Extensions::Tasker::Actor::FetchDelayedPush.allocate
     expect(actor.runner_class.push(**actor.args)).to include(requested: false, review_recovery: { examined: 1, created: 1, skipped: 0 })
     child = tasks.first(parent_id: source_task.id)
-    expect(child.values).to include(relationship_id: link.id, status: 'task.queued')
+    expect(child.values).to include(relationship_id: link.id, status: 'task.queued', task_delay: 0)
     expect(signals.first.values).to include(task_id: child.id, downstream_outcome: nil, success_credit_pending: true)
     body = receiver.pop(timeout: 1)
     expect(body).to include(parent_id: source_task.id, master_id: source_task.id, task_id: child.id, args: { status: 'ready' })
@@ -108,6 +108,17 @@ RSpec.describe Legion::Extensions::Tasker::Helpers::TechnicalRecovery, 'workflow
     expect(receiver).to be_empty
     expect(tasks.where(relationship_id: sibling.id)).to be_empty
     expect(signals.count).to eq(1)
+  end
+
+  it 'defers a recovery-created review child with a positive relationship delay' do
+    link.update(delay: 5)
+    source_task = parent
+
+    expect(worker.poll(now: now)).to include(review_recovery: { examined: 1, created: 1, skipped: 0 })
+
+    child = tasks.first(parent_id: source_task.id)
+    expect(child.values).to include(relationship_id: link.id, status: 'task.delayed', task_delay: 5)
+    expect(receiver).to be_empty
   end
 
   it 'honors the age window, current receipt, tenant and root task limits' do
