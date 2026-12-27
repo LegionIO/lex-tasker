@@ -248,7 +248,7 @@ client.find_delayed.each { |task| puts task.fetch(:id) }
 
 ## Development
 
-When local companions are present, the Gemfile resolves them from `.ci-dependencies/<repo>` or the monorepo root two directories above the extension. CI uses the released dependencies. Tests use SQLite and in-process transport.
+When local companions are present, the Gemfile resolves them from `.ci-dependencies/<repo>` or the monorepo root two directories above the extension. CI uses the released dependencies. Tests use SQLite and in-process transport. The full suite writes local coverage reports under `coverage/` using SimpleCov 1.3.3 or later.
 
 ## License
 
