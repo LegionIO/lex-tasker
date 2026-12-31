@@ -1,10 +1,22 @@
 # frozen_string_literal: true
 
 require 'spec_helper'
+require 'open3'
 require 'legion/extensions/tasker/runners/task_manager'
 
 RSpec.describe Legion::Extensions::Tasker::Runners::TaskManager do
   subject(:runner) { described_class }
+
+  it 'loads native settings in a fresh standalone process without host injection' do
+    source = <<~RUBY
+      require 'legion/settings'
+      Legion::Settings.loader = Legion::Settings::Loader.new
+      require 'legion/extensions/tasker/runners/task_manager'
+      abort 'missing native tasker settings' unless Legion::Extensions::Tasker::Runners::TaskManager.settings[:delayed_batch_size] == 100
+    RUBY
+    _stdout, stderr, status = Open3.capture3('bundle', 'exec', 'ruby', '-Ilib', '-e', source)
+    expect(status.success?).to be(true), stderr
+  end
 
   it 'keeps task persistence callable by the subscription without registering another job' do
     registered = runner.public_instance_methods(false) | runner.methods(false)

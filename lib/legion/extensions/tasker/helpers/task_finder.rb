@@ -8,6 +8,7 @@ require 'legion/transport'
 require 'legion/transport/messages/dynamic'
 require 'legion/transport/messages/subtask'
 require 'legion/json/helper'
+require 'legion/settings/helper'
 require 'time'
 
 module Legion
@@ -19,6 +20,7 @@ module Legion
 
           include Legion::Extensions::Tasker::Helpers::DelayedDispatch
           include Legion::Extensions::Tasker::Helpers::ReviewRoute
+          include Legion::Settings::Helper
           include Legion::Logging::Helper
           include Legion::Transport::Task::Protocol::Helper
           include Legion::JSON::Helper

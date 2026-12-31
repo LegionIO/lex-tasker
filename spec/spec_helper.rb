@@ -77,12 +77,6 @@ RSpec.configure do |config|
   config.disable_monkey_patching!
   config.include TaskerDatabaseExamples
   config.expect_with(:rspec) { |expectations| expectations.syntax = :expect }
-  config.before(:suite) do
-    # Standalone specs supply the settings mixin that LegionIO injects when building runners.
-    Legion::Extensions::Tasker::Runners.constants(false).each do |name|
-      Legion::Extensions::Tasker::Runners.const_get(name, false).include(Legion::Settings::Helper)
-    end
-  end
   config.before do
     Legion::Settings[:extensions][:tasker] = Legion::Extensions::Tasker.default_settings
   end

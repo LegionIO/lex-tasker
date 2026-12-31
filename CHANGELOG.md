@@ -6,6 +6,9 @@
 - Preserve bounded public outcome codes from verified runner receipts through committed task completion, without forwarding private diagnostics or result bodies.
 - Detach diagnostic values from caller-owned deliveries and retain existing ownership, rollback, supersession and redelivery guarantees.
 
+### Fixed
+- Include the native Settings helper on TaskFinder so standalone runner calls load Tasker defaults without host or test injection.
+
 ## [0.4.11] - 2026-12-27
 
 ### Fixed

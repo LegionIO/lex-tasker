@@ -220,7 +220,7 @@ The task-manager subscription calls `generate_task_id(function_id:, status: 'tas
 
 ## Settings
 
-Tasker reads dynamic process-local policy from `Legion::Settings[:extensions][:tasker]` through the settings helper injected by the framework. `def self.default_settings` lives in root `tasker.rb`, where defaults are registered at boot—not during client construction or reads. Statuses, routes, message types, and metadata use `Legion::Transport::Task::Protocol`; settings cannot rename persisted or wire identities.
+Tasker reads dynamic process-local policy from `Legion::Settings[:extensions][:tasker]` through the native settings helper included by TaskFinder. Standalone runners use the same defaults without host injection. `def self.default_settings` lives in root `tasker.rb`, where defaults are registered at boot—not during client construction or reads. Statuses, routes, message types, and metadata use `Legion::Transport::Task::Protocol`; settings cannot rename persisted or wire identities.
 
 | Extension setting | Default |
 |---|---:|
