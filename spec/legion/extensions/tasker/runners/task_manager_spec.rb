@@ -71,8 +71,7 @@ RSpec.describe Legion::Extensions::Tasker::Runners::TaskManager do
       now = Time.now
       referenced = tables.map do |table|
         task = Legion::Data::Model::Task.create(status: 'task.completed', created: now - 7200)
-        rows = Legion::Data::Model::Task.where(id: task.id).select(:id, Sequel[:id].as(:task_id), :status, :created)
-        TASKER_SPEC_DB.create_table(table, as: rows)
+        migrate_tasker_fixture(name: table.to_s)
         task.id
       end
       eligible = Legion::Data::Model::Task.create(status: 'task.completed', created: now - 5400)
@@ -109,10 +108,8 @@ RSpec.describe Legion::Extensions::Tasker::Runners::TaskManager do
   end
 
   it 'propagates database insert failures to the persistence consumer' do
-    TASKER_SPEC_DB.run("CREATE TRIGGER reject_task_insert BEFORE INSERT ON tasks BEGIN SELECT RAISE(FAIL, 'task write rejected'); END")
+    migrate_tasker_fixture(name: 'reject_task_insert')
     expect { runner.generate_task_id(function_id: nil) }.to raise_error(Sequel::DatabaseError, /task write rejected/)
-  ensure
-    TASKER_SPEC_DB.run('DROP TRIGGER IF EXISTS reject_task_insert')
   end
 
   it 'expires only aged queued work and leaves completed and fresh tasks intact' do
@@ -130,13 +127,10 @@ RSpec.describe Legion::Extensions::Tasker::Runners::TaskManager do
   it 'does not expire a task that completes after queued work is selected' do
     first = Legion::Data::Model::Task.create(created: Time.now - 7200, status: 'task.queued')
     second = Legion::Data::Model::Task.create(created: Time.now - 7200, status: 'task.queued')
-    TASKER_SPEC_DB.run("CREATE TRIGGER complete_selected AFTER UPDATE ON tasks WHEN NEW.id = #{first.id} AND NEW.status = 'task.expired' " \
-                       "BEGIN UPDATE tasks SET status = 'task.completed' WHERE id = #{second.id}; END")
+    migrate_tasker_fixture(name: 'expiry_race')
     expect(runner.expire_queued).to include(expired: 1, cancelled: 0)
     expect(first.refresh[:status]).to eq('task.expired')
     expect(second.refresh[:status]).to eq('task.completed')
-  ensure
-    TASKER_SPEC_DB.run('DROP TRIGGER IF EXISTS complete_selected')
   end
 
   it 'purges aged terminal tasks without removing active or recent work' do

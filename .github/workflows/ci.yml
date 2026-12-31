@@ -9,6 +9,8 @@ on:
 jobs:
   ci:
     uses: LegionIO/.github/.github/workflows/ci.yml@e0fc7364b73f446d4cb9bdc162a66ed34bf0daa7
+    with:
+      companion-gems: '{"legion-data":{"repository":"LegionIO/legion-data","ref":"d0fb9a27c50d41f5227e14a56e4c94e01a2f0a06"}}'
 
   excluded-files:
     uses: LegionIO/.github/.github/workflows/excluded-files.yml@main

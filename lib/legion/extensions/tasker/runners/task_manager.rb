@@ -27,9 +27,10 @@ module Legion
             end
             raise ArgumentError, 'purge age must be positive' unless age_seconds.positive?
 
-            aged = tasker_purge_candidates(status: status, cutoff: now - age_seconds)
-            ids = aged.order(Sequel[:tasks][:created], Sequel[:tasks][:id]).limit(limit).select_map(Sequel[:tasks][:id])
-            deleted = Legion::Data::Model::Task.where(id: ids, status: status).delete
+            cutoff = now - age_seconds
+            ids = Legion::Data::Model::Task.purge_candidates(cutoff: cutoff, limit: limit, statuses: status)
+            deleted = Legion::Data::Model::Task.where(id: ids, status: status, created: ..cutoff).delete
+            log.info "action=purge_tasks deleted=#{deleted}"
             { success: true, deleted: deleted }
           end
 
@@ -41,7 +42,7 @@ module Legion
 
             limit ||= policy.fetch(:recovery_limit)
             statuses = policy.fetch(:queued_statuses).map { |name| task_status(name: name) }
-            aged = Legion::Data::Model::Task.where(status: statuses).where { created <= now - age_seconds }
+            aged = Legion::Data::Model::Task.where(status: statuses, created: ..(now - age_seconds))
             tasks = aged.order(:created, :id).limit(limit).all
             counts = { success: true, expired: 0, cancelled: 0 }
             tasks.each do |task|
@@ -49,21 +50,12 @@ module Legion
               changed = Legion::Data::Model::Task.where(id: task.id, status: task[:status], cancelled_at: task[:cancelled_at]).update(status: status)
               counts[status == task_status(name: :cancelled) ? :cancelled : :expired] += changed
             end
-            counts
-          end
-
-          private
-
-          def tasker_purge_candidates(status:, cutoff:)
-            model = Legion::Data::Model::Task
-            aged = model.where(Sequel[:tasks][:status] => status).where(Sequel[:tasks][:created] <= cutoff)
-            # Scheduler history can retain a foreign key even on a Tasker-only worker.
-            %i[schedule_logs schedule_occurrences].each do |table|
-              next unless model.db.table_exists?(table)
-
-              aged = aged.left_join(table, task_id: Sequel[:tasks][:id]).where(Sequel[table][:task_id] => nil)
+            if counts.values_at(:expired, :cancelled).sum.positive?
+              log.info "action=expire_queued expired=#{counts[:expired]} cancelled=#{counts[:cancelled]}"
+            else
+              log.debug { 'action=expire_queued expired=0 cancelled=0' }
             end
-            aged
+            counts
           end
         end
       end

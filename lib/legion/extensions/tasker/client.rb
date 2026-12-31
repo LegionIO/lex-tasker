@@ -11,6 +11,7 @@ module Legion
 
         def initialize(data_model: nil, **)
           @data_model = data_model
+          log.debug { "action=client_initialize models_injected=#{!data_model.nil?}" }
         end
 
         def models_class

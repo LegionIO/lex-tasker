@@ -12,6 +12,7 @@ companion_root = File.expand_path('../..', __dir__) unless Dir.exist?(companion_
 end
 
 gem 'bundler', '>= 2'
+gem 'legionio', '>= 1.9.52'
 gem 'rake'
 gem 'rspec'
 gem 'rspec_junit_formatter'

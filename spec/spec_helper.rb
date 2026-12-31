@@ -15,33 +15,20 @@ require 'legion/data'
 require 'legion/transport'
 require 'legion/transport/connection'
 Legion::Transport::Connection.setup
+require 'concurrent'
+require 'legion/extensions/helpers/lex'
+require 'legion/extensions/actors/every'
+require 'legion/extensions/actors/subscription'
 require 'legion/extensions/tasker'
-require 'sequel'
 require 'timeout'
-Sequel.extension :migration
-
-TASKER_SPEC_DB = Sequel.sqlite
-Legion::Data::Connection.sequel = TASKER_SPEC_DB
-Sequel::Model.db = TASKER_SPEC_DB
-migration_root = File.join(Gem.loaded_specs.fetch('legion-data').full_gem_path, 'lib/legion/data/migrations')
-Sequel::Migrator.run(TASKER_SPEC_DB, migration_root)
-%w[extension runner function relationship task task_log node].each { |model| require "legion/data/models/#{model}" }
-
-module Legion
-  module Extensions
-    module Actors
-      class Every
-        include Legion::Settings::Helper
-      end
-
-      class Subscription
-        include Legion::Settings::Helper
-      end
-    end
-  end
-end
+require 'tmpdir'
 
 module TaskerDatabaseExamples
+  def migrate_tasker_fixture(name:, **)
+    path = File.expand_path("fixtures/migrations/#{name}", __dir__)
+    Legion::Data::Migration.migrate_extension(path: path, namespace: "Legion::Extensions::TaskerSpec::#{name}", name: "tasker_spec_#{name}")
+  end
+
   def seed_relationship(**attributes)
     extension = Legion::Data::Model::Extension.create(name: 'example', namespace: 'Example', exchange: 'example')
     source = Legion::Data::Model::Runner.create(extension_id: extension.id, name: 'source', queue: 'source', namespace: 'Example::Source')
@@ -60,7 +47,7 @@ module TaskerDatabaseExamples
       engine_options: { strict: true } }.merge(overrides)
   end
 
-  def bind_task_receiver(exchange:, tenant_id: 'tenant')
+  def bind_task_receiver(exchange:, tenant_id: 'tenant', **)
     declaration = Legion::Transport::Exchange.declaration(name: exchange, tenant_id: tenant_id)
     channel = Legion::Transport::Connection.channel
     queue = channel.queue_declare_without_recording_topology("tasker-spec-#{SecureRandom.uuid}")
@@ -81,14 +68,24 @@ RSpec.configure do |config|
     Legion::Settings[:extensions][:tasker] = Legion::Extensions::Tasker.default_settings
   end
   config.around do |example|
-    Legion::Settings.with_overlay(data: { connected: true }, transport: { messages: { encrypt: false } }) do
-      if example.metadata[:concurrent_dispatch] || example.metadata[:committed_updates]
-        # These examples need real commits or independent SQLite workers. They clean up their own fixtures.
+    original = Legion::Settings.loader.settings[:data]
+    Legion::Data.shutdown
+    Dir.mktmpdir('tasker-spec-') do |directory|
+      Legion::Settings.loader.settings[:data] = Legion::Data::Settings.default.merge(
+        adapter: 'sqlite', creds: { database: File.join(directory, 'shared.sqlite') }, connected: false,
+        dev_mode: true, dev_fallback: false, cache: { auto_enable: false, static_cache: false, ttl: 60 }, local: { enabled: false }
+      )
+      Legion::Data.setup_global
+      raise 'native shared Data setup did not connect' unless Legion::Settings[:data][:connected]
+
+      Legion::Settings.with_overlay(transport: { messages: { encrypt: false } }) do
         example.run
-      else
-        TASKER_SPEC_DB.transaction(rollback: :always, auto_savepoint: true) { example.run }
       end
+    ensure
+      Legion::Data.shutdown
     end
+  ensure
+    Legion::Settings.loader.settings[:data] = original
   end
   config.after { @tasker_queues&.each(&:delete) }
   config.after(:suite) { Legion::Transport::Connection.shutdown }

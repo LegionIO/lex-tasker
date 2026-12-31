@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.4.15] - 2026-12-31
+
+### Changed
+- Route ordinary saved chains through their registered destination and optional condition, transformation and delay stages. Remove direct application-extension invocation, business-result admission, specialized recovery and receipt policy from task orchestration.
+- Report unsupported relationship types and conflicting registered destinations before publication, retaining historical payloads, identities and uncertain send claims unchanged. This release does not convert or replay existing work.
+- Use named Data model lookups and the existing shared backup model lifecycle. Preserve both shipped numbered migrations and their schema receipts.
+- Report typed outcomes only after a successful native conditional write with matching stored identity and status, without application transactions, database locks or commit callbacks.
+
+### Fixed
+- Persist the outgoing tenant on newly created ordinary children and preserve the complete original result receipt, lineage, saved rules and earliest deadline.
+- Distinguish complete canonical envelopes from historical flat snapshots with inert options, preserving the original delay and cancellation semantics.
+- Keep implementation helpers outside runner catalogs, accept extra keyword context, restore the runner-return lint rule and add structured task lifecycle logging.
+- Make the container release script fail on command errors and build images for the declared extension version.
+
 ## [0.4.14] - 2026-12-31
 
 ### Fixed

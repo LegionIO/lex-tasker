@@ -9,6 +9,11 @@ RSpec.describe Legion::Extensions::Tasker::Data::DelayedDispatchMigration do
 
   let(:runner) { Legion::Extensions::Tasker::Runners::FetchDelayed }
 
+  before do
+    migrate(target: 1)
+    Legion::Data::Model::Task.restore_delayed_dispatch_backups!
+  end
+
   def legacy_delayed_task(fixture:, **overrides)
     parent_id = fixture[:parent][:id]
     snapshot = {
@@ -22,12 +27,11 @@ RSpec.describe Legion::Extensions::Tasker::Data::DelayedDispatchMigration do
                                      parent_id: parent_id, master_id: parent_id, status: 'task.delayed', payload: Legion::JSON.dump(snapshot))
   end
 
-  def migrate(target: 2)
-    Sequel::Migrator.run(TASKER_SPEC_DB, migration_path, table: :tasker_schema_info, target: target)
+  def migrate(target: 2, **)
+    Legion::Data::Migration.migrate_extension(path: migration_path, namespace: 'Legion::Extensions::Tasker', name: 'tasker', target: target)
   end
 
   def backups
-    require 'legion/extensions/tasker/data/delayed_dispatch_backup'
     Legion::Data::Model::TaskerDelayedDispatchBackup
   end
 
@@ -36,12 +40,12 @@ RSpec.describe Legion::Extensions::Tasker::Data::DelayedDispatchMigration do
     expect(migrate).to eq(2)
     expect(backups.count).to eq(0)
     expect(migrate(target: 0)).to eq(0)
-    expect(TASKER_SPEC_DB.table_exists?(:tasker_delayed_dispatch_backups)).to be(false)
+    expect { backups.count }.to raise_error(Sequel::DatabaseError)
   end
 
   it 'verifies the old flat child without rewriting it, then uses its own delay, original args and template' do
     fixture = seed_relationship
-    task = legacy_delayed_task(fixture: fixture)
+    task = legacy_delayed_task(fixture: fixture, options: { status: 'task.cancelled', deadline_at: (Time.now - 60).iso8601 })
     payload = task[:payload]
     fixture[:relationship].update(delay: 900, conditions: nil, transformation: '{"changed":true}', engine: 'liquid')
     expect(migrate).to eq(2)
@@ -82,7 +86,28 @@ RSpec.describe Legion::Extensions::Tasker::Data::DelayedDispatchMigration do
     expect(backups.count).to eq(0)
   end
 
-  def previously_migrated_child(fixture:)
+  it 'opens intact unsupported historical work and holds only its affected dispatch' do
+    fixture = seed_relationship(relationship_type: 'unsupported-example')
+    task = legacy_delayed_task(fixture: fixture, relationship_type: 'unsupported-example', options: { retained: true })
+    original = task.values.dup
+    expect(migrate).to eq(2)
+    expect(task.refresh.values).to eq(original)
+    expect(runner.fetch(now: task[:created] + 30)).to include(success: false, status: 'task.blocked',
+                                                              reason: :unsupported_relationship_type, task_id: task.id)
+    expect(task.refresh.values).to eq(original)
+    expect(backups.count).to eq(0)
+  end
+
+  it 'still rejects a forged historical target when its type is unsupported' do
+    fixture = seed_relationship(relationship_type: 'unsupported-example')
+    task = legacy_delayed_task(fixture: fixture, relationship_type: 'unsupported-example', function_id: -1)
+    original = task.values.dup
+    expect { migrate }.to raise_error(ArgumentError, /conflicting target IDs/)
+    expect(task.refresh.values).to eq(original)
+    expect(backups.count).to eq(0)
+  end
+
+  def previously_migrated_child(fixture:, **)
     task = legacy_delayed_task(fixture: fixture)
     original = task.values.slice(:payload, :task_delay, :depth)
     envelope = { event_key: "task:#{task.id}:legacy-dispatch", message_type: 'dynamic',
@@ -128,7 +153,7 @@ RSpec.describe Legion::Extensions::Tasker::Data::DelayedDispatchMigration do
   it 'protects backups referenced by a historical pending dispatch' do
     migrate
     task, = previously_migrated_child(fixture: seed_relationship)
-    TASKER_SPEC_DB.create_table(:task_dispatches, as: backups.select(:task_id))
+    migrate_tasker_fixture(name: 'dispatch_references')
     expect { migrate(target: 0) }.to raise_error(/dispatched task #{task.id}/)
     expect(backups.count).to eq(1)
     expect(task.refresh[:depth]).to eq(1)

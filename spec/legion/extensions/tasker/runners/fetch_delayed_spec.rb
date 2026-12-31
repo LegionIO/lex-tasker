@@ -198,4 +198,83 @@ RSpec.describe Legion::Extensions::Tasker::Runners::FetchDelayed do
     expect(child.refresh[:status]).to eq('task.delayed')
     expect(Timeout.timeout(5) { @staged.pop }).to include(task_id: due)
   end
+
+  it 'reports an unsupported relationship without changing its original child or stopping independent due work' do
+    fixture = seed_relationship(delay: 1)
+    child = Legion::Data::Model::Task[creator.check_subtasks(**completion_options(fixture: fixture))[:task_ids].first]
+    fixture[:relationship].update(relationship_type: 'unsupported-example')
+    original = child.values.dup
+    independent = Legion::Data::Model::Task.create(function_id: fixture[:action].id, status: 'task.delayed', task_delay: 0,
+                                                   function_args: Legion::JSON.dump({ independent: true }))
+    received = bind_task_receiver(exchange: 'example', tenant_id: nil)
+    expect(runner.fetch(now: child[:created] + 2)).to include(success: false, status: 'task.blocked',
+                                                              reason: :unsupported_relationship_type, relationship_id: fixture[:relationship].id,
+                                                              task_id: child.id, dispatched: 1)
+    expect(child.refresh.values).to eq(original)
+    expect(received.pop(timeout: 1)).to include(task_id: independent.id, args: { independent: true })
+    expect(@received.pop(timeout: 1)).to include(task_id: independent.id)
+    expect(@received).to be_empty
+    expect(@staged).to be_empty
+  end
+
+  it 'retains an unsupported saved type even if the current relationship is ordinary' do
+    fixture = seed_relationship(delay: 1)
+    child = Legion::Data::Model::Task[creator.check_subtasks(**completion_options(fixture: fixture))[:task_ids].first]
+    dispatch = Legion::JSON.load(child[:payload]).merge(relationship_type: 'unsupported-example')
+    child.update(payload: Legion::JSON.dump(dispatch))
+    original = child.values.dup
+    expect(runner.fetch(now: child[:created] + 2)).to include(status: 'task.blocked', reason: :unsupported_relationship_type)
+    expect(child.refresh.values).to eq(original)
+    expect(@received).to be_empty
+  end
+
+  it 'preserves inert saved options without changing the original route or result receipt' do
+    fixture = seed_relationship(delay: 1, options: '{}')
+    child = Legion::Data::Model::Task[creator.check_subtasks(**completion_options(fixture: fixture))[:task_ids].first]
+    dispatch = Legion::JSON.load(child[:payload])
+    dispatch[:options][:owner_hint] = { label: 'retained' }
+    child.update(payload: Legion::JSON.dump(dispatch))
+    original = child.values.slice(:payload, :function_args)
+    expect(runner.fetch(now: child[:created] + 2)).to include(dispatched: 1)
+    expect(@received.pop(timeout: 1)).to include(task_id: child.id, owner_hint: { label: 'retained' }, args: { value: 42 })
+    expect(child.refresh.values).to include(original)
+    expect(fixture[:relationship].refresh[:options]).to eq('{}')
+  end
+
+  %i[function_id runner_class function].each do |field|
+    it "rejects an actual conflicting stored #{field} before claiming or publishing the child" do
+      fixture = seed_relationship(delay: 1)
+      child = Legion::Data::Model::Task[creator.check_subtasks(**completion_options(fixture: fixture))[:task_ids].first]
+      dispatch = Legion::JSON.load(child[:payload])
+      dispatch[:options][field] = field == :function_id ? -1 : 'Unregistered'
+      child.update(payload: Legion::JSON.dump(dispatch))
+      original = child.values.dup
+      expect { runner.fetch(now: child[:created] + 2) }.to raise_error(ArgumentError, /conflicting target/)
+      expect(child.refresh.values).to eq(original)
+      expect(@received).to be_empty
+      expect(@staged).to be_empty
+    end
+  end
+
+  it 'allows only one native publisher to claim the same existing delayed row' do
+    fixture = seed_relationship(delay: 1)
+    child = Legion::Data::Model::Task[creator.check_subtasks(**completion_options(fixture: fixture))[:task_ids].first]
+    ready = Queue.new
+    start = Queue.new
+    workers = Array.new(2) do
+      Thread.new do
+        ready << true
+        start.pop
+        runner.fetch(now: child[:created] + 2)
+      end
+    end
+    2.times { ready.pop }
+    2.times { start << true }
+    receipts = workers.map(&:value)
+    expect(receipts.sum { |receipt| receipt.fetch(:dispatched) }).to eq(1)
+    expect(@received.pop(timeout: 1)).to include(task_id: child.id)
+    expect(@received).to be_empty
+    expect(child.refresh[:status]).to eq('task.queued')
+    expect(Legion::Data::Model::Task.where(parent_id: fixture[:parent][:id]).count).to eq(1)
+  end
 end

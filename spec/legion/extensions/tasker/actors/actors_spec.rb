@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'spec_helper'
+require 'open3'
 require 'legion/extensions/tasker/actors/check_subtask'
 require 'legion/extensions/tasker/actors/fetch_delayed'
 require 'legion/extensions/tasker/actors/fetch_delayed_push'
@@ -9,6 +10,26 @@ require 'legion/extensions/tasker/actors/task_manager'
 require 'legion/extensions/tasker/actors/updater'
 
 RSpec.describe 'Tasker actor policy' do
+  it 'loads the native published actor SDK without starting the host or loading model-provider code' do
+    source = <<~RUBY
+      require 'bundler/setup'
+      require 'legion/logging'
+      require 'legion/settings'
+      require 'legion/data'
+      require 'legion/transport'
+      require 'concurrent'
+      require 'legion/extensions/helpers/lex'
+      require 'legion/extensions/actors/every'
+      require 'legion/extensions/actors/subscription'
+      require 'legion/extensions/tasker/actors/fetch_delayed_push'
+      actor = Legion::Extensions::Tasker::Actor::FetchDelayedPush.allocate
+      abort 'native actor inheritance missing' unless actor.is_a?(Legion::Extensions::Actors::Every)
+      abort 'unexpected host boot' if $LOADED_FEATURES.any? { |path| path.end_with?('/legion/extensions/core.rb', '/legion/llm.rb') }
+    RUBY
+    _stdout, stderr, status = Open3.capture3('bundle', 'exec', 'ruby', '-Ilib', '-e', source)
+    expect(status.success?).to be(true), stderr
+  end
+
   it 'loads each subscription for direct dispatch without creating or chaining another task' do
     subscriptions = [
       Legion::Extensions::Tasker::Actor::CheckSubtask,
