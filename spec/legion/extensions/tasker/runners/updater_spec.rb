@@ -181,7 +181,11 @@ RSpec.describe Legion::Extensions::Tasker::Runners::Updater do
        receipt.merge(runner_class: 'Example::Target'), receipt.merge(function: 'consume')].each do |invalid|
         expect(runner.update_status(**options, runner_outcome: invalid)).to include(changed: false, reason: :outcome_mismatch)
       end
-      expect(runner.update_status(**options, tenant_id: 'other')).to include(changed: false, reason: :outcome_mismatch)
+      [options.except(:tenant_id), options.merge(tenant_id: nil), options.merge(tenant_id: 'other')].each do |fields|
+        update = Legion::Transport::Messages::TaskUpdate.new(**fields)
+        delivery = Legion::JSON.load(update.encode_message).merge(update.headers.transform_keys(&:to_sym))
+        expect(runner.update_status(**delivery)).to include(changed: false, reason: :outcome_mismatch)
+      end
       task.update(function_id: nil)
       expect(runner.update_status(**options)).to include(changed: false, reason: :outcome_mismatch)
       expect(task.refresh[:status]).to eq('task.running')
@@ -217,7 +221,8 @@ RSpec.describe Legion::Extensions::Tasker::Runners::Updater do
                                                              status: 'task.completed', tenant_id: 'tenant').once
       end
 
-      it 'persists an ordinary receipt and bounded outcome without a legacy privacy marker' do
+      it 'preserves an unscoped task receiving a scoped ordinary receipt without a legacy privacy marker' do
+        task.update(tenant_id: nil)
         ordinary = receipt.except(:gaia_private).merge(outcome_code: 'completed')
         update = Legion::Transport::Messages::TaskUpdate.new(**options, runner_outcome: ordinary, results: { value: 42 })
         delivery = Legion::JSON.load(update.encode_message).merge(update.headers.transform_keys(&:to_sym))

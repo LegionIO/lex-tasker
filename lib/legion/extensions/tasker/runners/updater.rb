@@ -68,9 +68,10 @@ module Legion
           def tasker_verified_outcome(task:, status:, token:, options:)
             receipt = options[:runner_outcome]
             return unless receipt.is_a?(Hash)
-            return if receipt.key?(:gaia_private) && ![true, false].include?(receipt[:gaia_private])
+            return unless [true, false].include?(receipt.fetch(:gaia_private, false))
             return unless Legion::Transport::Task::Protocol::TERMINAL_STATUSES.include?(status)
             return unless %i[runner_class function].all? { |key| receipt[key].is_a?(String) && !receipt[key].empty? }
+            return unless task[:tenant_id].nil? || task[:tenant_id] == options[:tenant_id]
             return unless tasker_execution_matches?(task: task.values, token: token, attempt_id: receipt[:attempt_id], tenant_id: options[:tenant_id])
 
             function = task.function

@@ -8,7 +8,7 @@ Task persistence and routing for [LegionIO](https://github.com/LegionIO/LegionIO
 gem install lex-tasker
 ```
 
-Version 0.4.13 requires `legion-settings >= 1.4.5`, `legion-data >= 1.11.7`, and released `legion-transport >= 1.4.32`. Actor mode requires Core to propagate persistence errors. Run Data migrations before starting Tasker. The framework discovers the extension's runners, queues, and actors automatically. The standalone lookup client does not require Core.
+Version 0.4.14 requires `legion-settings >= 1.4.5`, `legion-data >= 1.11.7`, and released `legion-transport >= 1.4.32`. Actor mode requires Core to propagate persistence errors. Run Data migrations before starting Tasker. The framework discovers the extension's runners, queues, and actors automatically. The standalone lookup client does not require Core.
 
 `LEGION_MODE=lite` uses in-process transport; Tasker still requires a real database. Lite mode is useful for integration tests but does not make the in-process broker durable.
 
@@ -48,6 +48,8 @@ A `TaskUpdate` for `task.running` checks the supplied tenant, token and attempt 
 A worker can finish a tracked task by sending `TaskUpdate` on `task.update` with a `runner_outcome` object. The object carries the registered `runner_class` and `function` strings and an optional `attempt_id`. Ordinary receipts require no privacy marker. Explicit legacy `gaia_private` booleans retain their existing behavior; malformed supplied values are rejected. The existing top-level `tenant_id` and `token` identify the tenant and execution when applicable.
 
 Tasker checks the identity against the stored task before writing. Only the delivery that changes the row can emit an outcome. After commit the host receives `task.completed`, `task.skipped`, `task.cancelled` or `task.failed` with the actual stored status. A rolled-back change emits nothing. The event is process-local and carries no arguments or results. Ordinary status updates keep their previous behavior.
+
+For a typed outcome, a non-null tenant stored on the task must match the supplied top-level `tenant_id` exactly. Missing, null or conflicting receipt scope returns `outcome_mismatch` without changing that task or emitting an outcome. Existing nil-tenant rows and untyped status updates keep their prior behavior; Tasker does not guess omitted scope from settings or broker topology.
 
 An optional `outcome_code` carries a declared, lowercase identifier of at most
 64 characters. Tasker forwards it only for a verified non-private receipt and

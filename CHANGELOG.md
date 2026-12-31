@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.4.14] - 2026-12-31
+
+### Fixed
+- Require typed outcomes for a task with a persisted tenant to carry that exact tenant. Missing, null or conflicting scope cannot complete that task; existing nil-tenant rows and untyped status updates retain their compatibility behavior.
+
 ## [0.4.13] - 2026-12-31
 
 ### Fixed
