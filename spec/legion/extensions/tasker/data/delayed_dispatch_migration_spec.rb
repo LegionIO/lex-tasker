@@ -107,6 +107,21 @@ RSpec.describe Legion::Extensions::Tasker::Data::DelayedDispatchMigration do
     expect(backups.count).to eq(0)
   end
 
+  it 'rejects verification before reading a Task model still bound to the previous shared target' do
+    legacy_delayed_task(fixture: seed_relationship)
+    profile = Legion::Settings.loader.settings.fetch(:data)
+    original_database = profile.fetch(:creds).fetch(:database)
+    Legion::Data::Connection.shutdown
+    profile[:creds][:database] = File.join(File.dirname(original_database), 'unbound.sqlite')
+    Legion::Data::Connection.setup
+    expect { described_class.upgrade }.to raise_error(Sequel::Error, /bound|binding|load/)
+  ensure
+    Legion::Data::Connection.shutdown
+    profile[:creds][:database] = original_database
+    profile[:connected] = false
+    Legion::Data.setup_global
+  end
+
   def previously_migrated_child(fixture:, **)
     task = legacy_delayed_task(fixture: fixture)
     original = task.values.slice(:payload, :task_delay, :depth)
@@ -126,6 +141,27 @@ RSpec.describe Legion::Extensions::Tasker::Data::DelayedDispatchMigration do
     migrate(target: 1)
     expect(task.refresh.values).to include(original)
     expect(backups.count).to eq(0)
+  end
+
+  it 'retries the real migration after original values were restored but the journal receipt remained' do
+    migrate
+    task, original = previously_migrated_child(fixture: seed_relationship)
+    receipt = backups[task.id].values.dup
+    Legion::Data::Model::Task.where(id: task.id).update(original)
+    restored = task.refresh.values.dup
+    journal = Legion::Data::Model::Extension.first(namespace: 'Legion::Extensions::Tasker')
+    expect(journal[:schema_version]).to eq(2)
+    expect(backups[task.id].values).to eq(receipt)
+
+    expect(migrate(target: 1)).to eq(1)
+    expect(task.refresh.values).to eq(restored)
+    expect(backups.count).to eq(0)
+    expect(journal.refresh[:schema_version]).to eq(1)
+    expect(migrate(target: 1)).to eq(1)
+    expect(migrate).to eq(2)
+    expect(task.refresh.values).to eq(restored)
+    expect(backups.count).to eq(0)
+    expect(journal.refresh[:schema_version]).to eq(2)
   end
 
   it 'preserves prior backups when opening a migrated schema and refuses rollback after delivery' do

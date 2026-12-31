@@ -15,6 +15,7 @@ module Legion
 
           # Verify historical payloads in place. Dispatch understands both formats.
           def upgrade(**)
+            Legion::Data::Models.validate_shared_binding!(model: Legion::Data::Model::Task)
             log.debug { 'action=verify_delayed_dispatch status=starting' }
             checked = 0
             tasker_find_delayed.each do |task|

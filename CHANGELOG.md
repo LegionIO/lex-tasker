@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.16] - 2026-12-31
+
+### Fixed
+- Validate the shared Task model binding before migration verification through the native Data API, preserving the original source check without passing a database connection.
+- Qualify interrupted rollback retry through the real migration entry against corrected Data, retaining saved task values and the existing extension journal.
+- Keep ordinary fleet reads and accepted historical numeric-string delays explicit; select the corrected immutable Data input for both test and security CI.
+
 ## [0.4.15] - 2026-12-31
 
 ### Changed

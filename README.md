@@ -10,7 +10,7 @@ gem install lex-tasker
 
 Tasker needs the shared `Legion::Data::Model` lifecycle and connected transport. It never opens a machine-local store. Data owns the database adapter and connection settings. Run Data and extension migrations before starting the actors. The standalone lookup client does not require the host.
 
-The 0.4.15 candidate requires Data 1.11.24. That Data release is pending; CI selects the verified [Data #94](https://github.com/LegionIO/legion-data/pull/94) commit `d0fb9a27c50d41f5227e14a56e4c94e01a2f0a06` through the official companion input. Publish Data before releasing this Tasker version.
+The 0.4.16 candidate requires Data 1.11.24. That Data release is pending; CI selects the verified [Data #94](https://github.com/LegionIO/legion-data/pull/94) commit `792aa653886bd35114aa4066f244705b51bf33b8` through the official companion input. Publish Data before releasing this Tasker version.
 
 `LEGION_MODE=lite` selects in-process transport. That transport is not durable and does not replace task persistence.
 
@@ -33,6 +33,8 @@ Tracked redeliveries reuse an existing child, including terminal children. A tas
 A known preparation failure or a definite `unroutable` or `nacked` rejection can return the same child to delayed status if no destination has advanced it. Confirmation timeouts, spooled messages and interrupted publications retain the queued claim. Parent redelivery and delayed polling do not send that child again. Database and broker operations are independent: queued status alone does not prove execution.
 
 The delayed fetch and wake use bounded eligible-work queries. Future work waits until its original delay is due. Cancellation and expiry may end the wait earlier. Delivery rechecks the stored delay and deadlines. One unroutable destination does not prevent the rest of an eligible batch from being examined; the publication error is still raised.
+
+Ordinary delayed reads cover all tenants in the bound shared store. Each task retains its saved tenant; the process tenant setting does not filter this fleet queue. Prior specialized reservations are not resumed. Historical numeric strings such as `"30"` remain valid delays under the same finite, nonnegative normalization as numeric values.
 
 A selected unsupported relationship type returns `task.blocked`, `unsupported_relationship_type` and its relationship ID before any child is created or sent. Unsupported saved relationship types are reported and retained unchanged. Inert stored options remain on their original row; ordinary native options remain intact. Tasker does not reinterpret specialized historical types as ordinary work. Existing task IDs, payloads, lineage, receipts and uncertain send claims remain in place. Owners must qualify their receivers and saved routing before activating affected relationships; this release performs no conversion or replay.
 
