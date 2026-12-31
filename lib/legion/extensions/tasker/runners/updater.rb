@@ -77,7 +77,16 @@ module Legion
             return unless runner && function[:name] == receipt[:function] && runner[:namespace] == receipt[:runner_class]
 
             { task_id: task.id, runner_class: runner[:namespace], function: function[:name], tenant_id: task[:tenant_id] || options[:tenant_id],
-              attempt_id: receipt[:attempt_id], gaia_private: receipt[:gaia_private] }.compact
+              attempt_id: receipt[:attempt_id], gaia_private: receipt[:gaia_private], outcome_code: tasker_outcome_code(receipt: receipt) }.compact
+          end
+
+          def tasker_outcome_code(receipt:)
+            return if receipt[:gaia_private]
+
+            code = receipt[:outcome_code]
+            return unless code.is_a?(String) && code.ascii_only? && code.match?(/\A[a-z][a-z0-9_]{0,63}\z/)
+
+            code.dup.freeze
           end
 
           def tasker_report_outcome(event:, stored:, expected:)

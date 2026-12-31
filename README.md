@@ -8,7 +8,7 @@ Task persistence and routing for [LegionIO](https://github.com/LegionIO/LegionIO
 gem install lex-tasker
 ```
 
-Version 0.4.10 requires `legion-settings >= 1.4.5`, `legion-data >= 1.11.7`, and released `legion-transport >= 1.4.32`. Actor mode requires Core to propagate persistence errors. Run Data migrations before starting Tasker. The framework discovers the extension's runners, queues, and actors automatically. The standalone lookup client does not require Core.
+Version 0.4.12 requires `legion-settings >= 1.4.5`, `legion-data >= 1.11.7`, and released `legion-transport >= 1.4.32`. Actor mode requires Core to propagate persistence errors. Run Data migrations before starting Tasker. The framework discovers the extension's runners, queues, and actors automatically. The standalone lookup client does not require Core.
 
 `LEGION_MODE=lite` uses in-process transport; Tasker still requires a real database. Lite mode is useful for integration tests but does not make the in-process broker durable.
 
@@ -46,6 +46,11 @@ A `TaskUpdate` for `task.running` checks the supplied tenant, token and attempt 
 A worker can finish a tracked task by sending `TaskUpdate` on `task.update` with a `runner_outcome` object. The object carries the registered `runner_class` and `function` strings, a `gaia_private` boolean and an optional `attempt_id`. The existing top-level `tenant_id` and `token` identify the tenant and execution when applicable.
 
 Tasker checks the identity against the stored task before writing. Only the delivery that changes the row can emit an outcome. After commit the host receives `task.completed`, `task.skipped`, `task.cancelled` or `task.failed` with the actual stored status. A rolled-back change emits nothing. The event is process-local and carries no arguments or results. Ordinary status updates keep their previous behavior.
+
+An optional `outcome_code` carries a declared, lowercase identifier of at most
+64 characters. Tasker forwards it only for a verified non-private receipt and
+captures its value before commit. Free-form errors, arguments and result bodies
+are never added to the event. Install this consumer before Core 1.9.82 workers.
 
 The worker sends a separate `CheckSubtask` on `task.subtask.check` with `required_parent_status: 'task.completed'` and the parent `execution_token` when present. The two queues can deliver out of order. If the parent is still running, Tasker raises before evaluating relationships and lets the subscription retry. An unsuccessful terminal status or a mismatched execution ends the branch.
 

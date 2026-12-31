@@ -217,6 +217,30 @@ RSpec.describe Legion::Extensions::Tasker::Runners::Updater do
                                                              status: 'task.completed', tenant_id: 'tenant').once
       end
 
+      it 'publishes the committed diagnostic once and detaches it from the reused delivery' do
+        update = Legion::Transport::Messages::TaskUpdate.new(**options, status:         'task.failed',
+                                                                        runner_outcome: receipt.merge(outcome_code: 'validation_failed'))
+        delivery = Legion::JSON.load(update.encode_message).merge(update.headers.transform_keys(&:to_sym))
+        TASKER_SPEC_DB.transaction do
+          expect(runner.update_status(**delivery)).to include(changed: true)
+          delivery[:runner_outcome][:outcome_code].replace('generation_failed')
+          expect(Legion::Events).not_to have_received(:emit)
+        end
+        expect(runner.update_status(**delivery)).to include(changed: false)
+        expect(task.refresh[:status]).to eq('task.failed')
+        expect(Legion::Events).to have_received(:emit).once.with(
+          'task.failed', hash_including(task_id: task.id, status: 'task.failed', outcome_code: 'validation_failed')
+        )
+      end
+
+      it 'never publishes a private diagnostic code' do
+        runner.update_status(**options, status:         'task.failed',
+                                        runner_outcome: receipt.merge(gaia_private: true, outcome_code: 'validation_failed'))
+        expect(task.refresh[:status]).to eq('task.failed')
+        expect(Legion::Events).to have_received(:emit).once.with('task.failed', hash_including(gaia_private: true))
+        expect(Legion::Events).not_to have_received(:emit).with('task.failed', hash_including(outcome_code: anything))
+      end
+
       it 'waits for the outer commit and discards an outcome rolled back to a savepoint' do
         task_id = task.id
         TASKER_SPEC_DB.transaction do

@@ -3,7 +3,7 @@
 module Legion
   module Extensions
     module Tasker
-      VERSION = '0.4.10'
+      VERSION = '0.4.12'
     end
   end
 end
