@@ -288,7 +288,7 @@ module Legion
               tasker_publish(type: type, options: dispatch.fetch(:options), attached: attached) do
                 # Interruption can occur after the broker has accepted the
                 # packet but before the owner receives its confirmation.
-                restore_pending = false if tasker_measured?(relationship: dispatch)
+                restore_pending = false
               end
               restore_pending = false
             rescue Legion::Transport::EncryptionNotReady, Legion::Transport::PayloadTooLarge, Legion::Transport::TenantQuota::QuotaExceededError => e
@@ -304,11 +304,9 @@ module Legion
             true
           end
 
-          def tasker_retryable_publication?(dispatch:, rejection:)
-            return true unless tasker_measured?(relationship: dispatch)
-
-            # The evaluator or transport spool may already own this child.
-            # Only a definite rejection permits another measured delivery.
+          def tasker_retryable_publication?(rejection:, **)
+            # The destination or transport spool may already own this child.
+            # Only a definite rejection permits another delivery.
             %i[unroutable nacked].include?(rejection.result[:status])
           end
 

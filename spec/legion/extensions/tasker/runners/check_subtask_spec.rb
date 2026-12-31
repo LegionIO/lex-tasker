@@ -2,6 +2,7 @@
 
 require 'spec_helper'
 require 'legion/extensions/tasker/runners/check_subtask'
+require 'legion/extensions/tasker/runners/fetch_delayed'
 require 'legion/transport/messages/check_subtask'
 
 RSpec.describe Legion::Extensions::Tasker::Runners::CheckSubtask do
@@ -46,11 +47,42 @@ RSpec.describe Legion::Extensions::Tasker::Runners::CheckSubtask do
                                principal_id: 'principal', tenant_id: 'tenant', schema: { value: 'integer' }, engine_options: { strict: true })
   end
 
-  it 'preserves ordinary relationship retry behavior on a confirmation timeout' do
+  %i[confirm_timeout spooled failed].each do |status|
+    it "retains the ordinary child without another send after #{status}" do
+      fixture = seed_relationship
+      input = completion_options(fixture: fixture)
+      allow(Legion::Transport::Publisher).to receive(:publish).and_return(accepted: false, status: status)
+      expect { runner.check_subtasks(**input) }.to raise_error(Legion::Transport::PublishRejected)
+      child = Legion::Data::Model::Task.first(parent_id: fixture[:parent][:id])
+      expect(child.status).to eq('task.queued')
+      expect(runner.check_subtasks(**input)).to include(created: 0, task_ids: [child.id])
+      expect(Legion::Extensions::Tasker::Runners::FetchDelayed.fetch).to include(dispatched: 0)
+      expect(Legion::Transport::Publisher).to have_received(:publish).once
+      expect(@received).to be_empty
+    end
+  end
+
+  it 'retains the ordinary claim when publication is interrupted after delivery' do
     fixture = seed_relationship
     input = completion_options(fixture: fixture)
-    allow(Legion::Transport::Publisher).to receive(:publish).and_return(accepted: false, status: :confirm_timeout)
-    expect { runner.check_subtasks(**input) }.to raise_error(Legion::Transport::PublishRejected, /confirm_timeout/)
+    allow(Legion::Transport::Publisher).to receive(:publish).and_wrap_original do |publish, **args|
+      publish.call(**args)
+      raise 'confirmation interrupted'
+    end
+    expect { runner.check_subtasks(**input) }.to raise_error('confirmation interrupted')
+    child = Legion::Data::Model::Task.first(parent_id: fixture[:parent][:id])
+    expect(child.status).to eq('task.queued')
+    expect(@received.pop(timeout: 1)).to include(task_id: child.id)
+    expect(runner.check_subtasks(**input)).to include(created: 0, task_ids: [child.id])
+    expect(Legion::Transport::Publisher).to have_received(:publish).once
+    expect(@received).to be_empty
+  end
+
+  it 'retries the same ordinary child after a definite negative acknowledgement' do
+    fixture = seed_relationship
+    input = completion_options(fixture: fixture)
+    allow(Legion::Transport::Publisher).to receive(:publish).and_return(accepted: false, status: :nacked)
+    expect { runner.check_subtasks(**input) }.to raise_error(Legion::Transport::PublishRejected)
     child = Legion::Data::Model::Task.first(parent_id: fixture[:parent][:id])
     expect(child.status).to eq('task.delayed')
     allow(Legion::Transport::Publisher).to receive(:publish).and_call_original
@@ -181,6 +213,18 @@ RSpec.describe Legion::Extensions::Tasker::Runners::CheckSubtask do
       expect(@received.pop(timeout: 5)).to include(args: stored)
       expect(@received).to be_empty
       expect(Legion::Data::Model::Task.where(parent_id: parent.id).count).to eq(1)
+    end
+
+    it 'fans out a matching saved Array once and rejects a conflicting Array' do
+      stored = [{ value: 1 }, { value: 2 }]
+      parent.update(relationship_id: fixture[:relationship].id, results: Legion::JSON.dump(stored))
+      delivery = options.merge(result: stored)
+      first = runner.check_subtasks(**delivery)
+      expect(first).to include(created: 2)
+      expect(runner.check_subtasks(**delivery)).to include(created: 0, task_ids: first[:task_ids])
+      expect(runner.check_subtasks(**delivery, result: stored.reverse)).to include(reason: :parent_mismatch, created: 0)
+      expect(Array.new(2) { @received.pop(timeout: 1)[:args] }).to eq(stored)
+      expect(@received).to be_empty
     end
 
     it 'does not inspect a private check against a saved result' do

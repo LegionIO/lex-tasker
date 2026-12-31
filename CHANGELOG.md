@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.4.13] - 2026-12-31
+
+### Fixed
+- Retain ordinary task publication claims after confirmation timeouts, spooling or interruption. Retry the original child only after a definite rejection or known preparation failure.
+- Accept matching stored Array results for tracked relationship fanout without creating duplicate children on redelivery.
+- Preserve the earliest historical deadline and exclude inherited parent execution tokens and attempts when reading flat delayed payloads.
+- Accept ordinary runner receipts without a legacy privacy marker while preserving explicit legacy receipt behavior and committed outcome reporting.
+
 ## [0.4.12] - 2026-12-31
 
 ### Added

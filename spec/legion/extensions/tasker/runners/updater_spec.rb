@@ -177,7 +177,7 @@ RSpec.describe Legion::Extensions::Tasker::Runners::Updater do
     before { stub_const('Legion::Events', spy('Events')) }
 
     it 'rejects an unverified runner, function, tenant or privacy flag before writing anything' do
-      [nil, {}, receipt.except(:gaia_private), receipt.merge(gaia_private: 'false'),
+      [nil, {}, receipt.merge(gaia_private: 'false'),
        receipt.merge(runner_class: 'Example::Target'), receipt.merge(function: 'consume')].each do |invalid|
         expect(runner.update_status(**options, runner_outcome: invalid)).to include(changed: false, reason: :outcome_mismatch)
       end
@@ -215,6 +215,17 @@ RSpec.describe Legion::Extensions::Tasker::Runners::Updater do
         expect(Legion::JSON.load(task.refresh[:results])).to eq(value: 42)
         expect(Legion::Events).to have_received(:emit).with('task.completed', **receipt, task_id: task.id,
                                                              status: 'task.completed', tenant_id: 'tenant').once
+      end
+
+      it 'persists an ordinary receipt and bounded outcome without a legacy privacy marker' do
+        ordinary = receipt.except(:gaia_private).merge(outcome_code: 'completed')
+        update = Legion::Transport::Messages::TaskUpdate.new(**options, runner_outcome: ordinary, results: { value: 42 })
+        delivery = Legion::JSON.load(update.encode_message).merge(update.headers.transform_keys(&:to_sym))
+        expect(runner.update_status(**delivery)).to include(changed: true)
+        expect(runner.update_status(**delivery)).to include(changed: false)
+        expect(Legion::JSON.load(task.refresh[:results])).to eq(value: 42)
+        expect(Legion::Events).to have_received(:emit).once.with('task.completed', **ordinary, task_id: task.id,
+                                                                               status: 'task.completed', tenant_id: 'tenant')
       end
 
       it 'publishes the committed diagnostic once and detaches it from the reused delivery' do

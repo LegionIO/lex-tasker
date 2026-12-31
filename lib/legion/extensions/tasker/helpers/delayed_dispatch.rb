@@ -48,6 +48,7 @@ module Legion
             metadata = parent.slice(*Legion::Transport::Task::Protocol::METADATA_FIELDS).except(:message_id)
             rules = snapshot.fetch_values(:conditions, :transformation)
             envelope = metadata.merge(snapshot.slice(*Legion::Transport::Task::Protocol::METADATA_FIELDS, :results, :runner_id))
+                               .except(:execution_token, :attempt_id)
             envelope[:conditions], envelope[:transformation] = rules
             original = snapshot[:function_args] || parent[:original_args] || parent[:function_args] || parent.fetch(:args, {})
             original = json_load(original) if original.is_a?(String)
@@ -55,8 +56,16 @@ module Legion
 
             results = snapshot.fetch(:results)
             envelope.merge!(task.slice(:relationship_id, :function_id, :parent_id, :master_id))
+            deadline = tasker_historical_deadline(task: task, snapshot: snapshot, parent: parent)
+            envelope[:deadline_at] = deadline if deadline
             envelope.merge(task_id: task[:id], function_args: original, args: results.is_a?(Hash) ? results : original,
                            depth: snapshot.fetch(:depth, task[:depth]))
+          end
+
+          def tasker_historical_deadline(task:, snapshot:, parent:)
+            [task[:deadline_at], snapshot[:deadline_at], parent[:deadline_at]].compact.map do |value|
+              value.is_a?(String) ? Time.parse(value) : value
+            end.min
           end
 
           def tasker_delayed_invocation(task:, payload:)

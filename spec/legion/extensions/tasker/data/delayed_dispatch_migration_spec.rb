@@ -57,6 +57,21 @@ RSpec.describe Legion::Extensions::Tasker::Data::DelayedDispatchMigration do
     expect(task.refresh[:status]).to eq('conditioner.queued')
   end
 
+  it 'retains the earliest historical deadline without inheriting parent execution ownership' do
+    fixture = seed_relationship
+    deadline = Time.at(Time.now.to_i + 120)
+    snapshot = {
+      deadline_at: (deadline + 60).iso8601(6), execution_token: 'old-parent', attempt_id: 'old-attempt',
+      payload: completion_options(fixture: fixture, deadline_at: deadline.iso8601(6), execution_token: 'parent', attempt_id: 'attempt')
+    }
+    task = legacy_delayed_task(fixture: fixture, **snapshot)
+    receiver = bind_task_receiver(exchange: 'task')
+    expect(runner.fetch(now: task[:created] + 30)).to include(dispatched: 1)
+    packet = receiver.pop(timeout: 1)
+    expect(Time.parse(packet[:deadline_at])).to be_within(0.001).of(deadline)
+    expect(packet.keys & %i[execution_token attempt_id]).to be_empty
+  end
+
   it 'names an invalid historical target without mutating either row' do
     fixture = seed_relationship
     valid = legacy_delayed_task(fixture: fixture)

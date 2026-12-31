@@ -82,8 +82,6 @@ module Legion
             return false if context[:gaia_private]
 
             result = context.fetch(:result) { context[:results] }
-            return false unless result.is_a?(Hash)
-
             json_load(parent[:results]) == json_load(json_dump(result))
           end
 

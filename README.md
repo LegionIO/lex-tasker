@@ -8,7 +8,7 @@ Task persistence and routing for [LegionIO](https://github.com/LegionIO/LegionIO
 gem install lex-tasker
 ```
 
-Version 0.4.12 requires `legion-settings >= 1.4.5`, `legion-data >= 1.11.7`, and released `legion-transport >= 1.4.32`. Actor mode requires Core to propagate persistence errors. Run Data migrations before starting Tasker. The framework discovers the extension's runners, queues, and actors automatically. The standalone lookup client does not require Core.
+Version 0.4.13 requires `legion-settings >= 1.4.5`, `legion-data >= 1.11.7`, and released `legion-transport >= 1.4.32`. Actor mode requires Core to propagate persistence errors. Run Data migrations before starting Tasker. The framework discovers the extension's runners, queues, and actors automatically. The standalone lookup client does not require Core.
 
 `LEGION_MODE=lite` uses in-process transport; Tasker still requires a real database. Lite mode is useful for integration tests but does not make the in-process broker durable.
 
@@ -18,6 +18,8 @@ Run Data migrations before loading Tasker. Tasker keeps migrations 001 and 002 s
 
 Tasker understands the flat relationship snapshot from 0.3.10, the 0.4.0 dispatch envelope and CLI tasks with only serialized `function_args`. Relationship children keep their saved delay, inputs and templates even when their relationship changes. A direct CLI invocation uses the registered function and its stored delay. If an older producer discarded that delay, the configured default applies.
 
+Flat historical children retain the earliest deadline recorded on the task, snapshot or parent payload. Parent execution tokens and attempt IDs do not become the child's execution ownership. Canonical saved dispatches retain their existing reader and identity.
+
 Before rolling back, stop workers and back up the database. A rollback can restore prior conversion backups only while the task is still delayed, its converted fields are unchanged and no historical dispatch references it. If the schema cannot represent the original values or any row has advanced, the rollback fails and retains the backups.
 
 ## Persistence and publication
@@ -26,7 +28,7 @@ Before rolling back, stop workers and back up the database. A rollback can resto
 2. Tasker selects active relationships that permit the chain. It skips disabled and local-only actions and checks the depth and fanout limits before creating children.
 3. Each relationship and result has its own destination, original arguments and lineage. Ordinary relationships run conditions before transformations. A destination with neither stage receives its arguments directly. The registered runner routing key takes precedence over the legacy exchange and queue prefix.
 4. Ordinary children start as delayed Task rows with a stored `{ message_type:, options: }` envelope. An immediate child uses a zero delay. Technical evaluations and workflow reviews reserve immediate children in `task.dispatching`. Each delivery must claim the pending row before calling `publish!`, so competing workers cannot publish the same pending task twice.
-5. Tasker propagates attachment and publication errors. Ordinary deliveries return to their previous pending status if the destination has not advanced. [Technical evaluations](#independent-technical-evaluations) keep their claim when delivery is uncertain. A stale update cannot rewind a completed task.
+5. Tasker propagates attachment and publication errors. A known preparation failure or definite `unroutable`/`nacked` rejection can return a child to its previous pending status if the destination has not advanced. Confirmation timeouts, spooled messages and interrupted publications retain the queued claim for ordinary work and [technical evaluations](#independent-technical-evaluations). Parent redelivery and delayed polling do not send it again. A stale update cannot rewind a completed task.
 
 The database and broker operate independently. A crash between the status update and broker acceptance can leave a task queued. Handlers that perform external effects still need idempotency.
 
@@ -43,7 +45,7 @@ Tasker checks for cancellation and unsuccessful terminal states before evaluatin
 
 A `TaskUpdate` for `task.running` checks the supplied tenant, token and attempt against the stored task. A concurrent change to the tenant, function or execution identity prevents the write. Older messages without extra scope continue to work on unclaimed tasks.
 
-A worker can finish a tracked task by sending `TaskUpdate` on `task.update` with a `runner_outcome` object. The object carries the registered `runner_class` and `function` strings, a `gaia_private` boolean and an optional `attempt_id`. The existing top-level `tenant_id` and `token` identify the tenant and execution when applicable.
+A worker can finish a tracked task by sending `TaskUpdate` on `task.update` with a `runner_outcome` object. The object carries the registered `runner_class` and `function` strings and an optional `attempt_id`. Ordinary receipts require no privacy marker. Explicit legacy `gaia_private` booleans retain their existing behavior; malformed supplied values are rejected. The existing top-level `tenant_id` and `token` identify the tenant and execution when applicable.
 
 Tasker checks the identity against the stored task before writing. Only the delivery that changes the row can emit an outcome. After commit the host receives `task.completed`, `task.skipped`, `task.cancelled` or `task.failed` with the actual stored status. A rolled-back change emits nothing. The event is process-local and carries no arguments or results. Ordinary status updates keep their previous behavior.
 
@@ -54,7 +56,7 @@ are never added to the event. Install this consumer before Core 1.9.82 workers.
 
 The worker sends a separate `CheckSubtask` on `task.subtask.check` with `required_parent_status: 'task.completed'` and the parent `execution_token` when present. The two queues can deliver out of order. If the parent is still running, Tasker raises before evaluating relationships and lets the subscription retry. An unsuccessful terminal status or a mismatched execution ends the branch.
 
-When a relationship task already has a saved public result, Tasker checks that the new result matches it before evaluating relationships and again before creating children. A private check cannot replace a saved public result. A status-only parent has no stored output to compare. Matching redeliveries reuse the same child.
+When a relationship task already has a saved public result, Tasker checks that the new result matches it before evaluating relationships and again before creating children. Matching Arrays retain the existing fanout contract and distinct child identities. A private check cannot replace a saved public result. A status-only parent has no stored output to compare. Matching redeliveries reuse the same child.
 
 Upgrade Tasker consumers before workers start sending these optional fields. Polls and older checks without the prerequisite still work.
 
