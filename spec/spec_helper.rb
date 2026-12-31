@@ -1,6 +1,11 @@
 # frozen_string_literal: true
 
 require 'bundler/setup'
+require 'simplecov'
+SimpleCov.start do
+  add_filter '/spec/'
+end
+
 ENV['LEGION_MODE'] = 'lite'
 require 'legion/logging'
 Legion::Logging.setup(level: 'fatal', log_file: File::NULL, log_stdout: false, async: false)

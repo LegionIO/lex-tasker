@@ -6,6 +6,11 @@
 - Preserve bounded public outcome codes from verified runner receipts through committed task completion, without forwarding private diagnostics or result bodies.
 - Detach diagnostic values from caller-owned deliveries and retain existing ownership, rollback, supersession and redelivery guarantees.
 
+## [0.4.11] - 2026-12-27
+
+### Fixed
+- Replace the unused Codecov uploader dependency, which caps SimpleCov below its patched releases, with SimpleCov 1.3.3 or later. Generate local coverage when the full suite runs.
+
 ## [0.4.10] - 2026-12-26
 
 ### Fixed

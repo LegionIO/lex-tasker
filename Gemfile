@@ -12,10 +12,10 @@ companion_root = File.expand_path('../..', __dir__) unless Dir.exist?(companion_
 end
 
 gem 'bundler', '>= 2'
-gem 'codecov'
 gem 'rake'
 gem 'rspec'
 gem 'rspec_junit_formatter'
 gem 'rubocop'
 gem 'rubocop-legion', '~> 0.1'
+gem 'simplecov', '>= 1.3.3'
 gem 'sqlite3'
