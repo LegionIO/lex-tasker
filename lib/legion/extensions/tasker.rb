@@ -10,7 +10,7 @@ module Legion
   module Extensions
     module Tasker
       PAYLOAD_METADATA = %i[entry_binding execution publication target_revision relationship_snapshot child_index].freeze
-      BOUND_DATA_MINIMUM = '1.11.28'
+      BOUND_DATA_MINIMUM = '1.11.29'
       MATCHING_DATA_MINIMUM = '1.11.29'
       extend Legion::Extensions::Core if Legion::Extensions.const_defined? :Core, false
 

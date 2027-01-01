@@ -267,56 +267,15 @@ module Legion
 
           private
 
-          def tasker_scheduler_models(**)
-            return unless Legion::Extensions.const_defined?(:Scheduler, false)
-
-            owner = Legion::Extensions::Scheduler
-            return unless owner.const_defined?(:Data, false) && owner::Data.const_defined?(:Model, false)
-
-            models = owner::Data::Model
-            return unless models.const_defined?(:Schedule, false) && models.const_defined?(:ScheduleOccurrence, false)
-            return unless [models::Schedule, models::ScheduleOccurrence].all? { |model| model.db.equal?(tasker_models::Task.db) }
-
-            models
-          end
-
-          def tasker_schedule_origin_matches?(task:, context:, pending_only: true, **)
-            models = tasker_scheduler_models
-            return false unless models
-            return false unless tasker_schedule_ids?(context: context)
-
-            occurrence = models::ScheduleOccurrence[context[:occurrence_id]]
-            schedule = models::Schedule[context[:schedule_id]]
-            return false unless occurrence && schedule && schedule[:active] && schedule[:function_id] == task[:function_id]
-            return false unless occurrence[:task_id] == task[:id] && occurrence[:schedule_id] == schedule.id
-            return false if pending_only && !tasker_schedule_pending?(occurrence: occurrence)
-            return false unless schedule[:definition_version] == context[:definition_version]
-
-            expected = "schedule:#{schedule.id}:#{context[:definition_version]}:#{occurrence[:scheduled_at].to_time.getutc.iso8601(6)}"
-            options = tasker_stored_payload(task: task).fetch(:options)
-            occurrence[:occurrence_key] == expected && %i[schedule_id occurrence_id definition_version].all? { |field| options[field] == context[field] }
-          end
-
-          def tasker_schedule_pending?(occurrence:, **)
-            occurrence[:delivered_at].nil? && occurrence[:completed_at].nil? &&
-              occurrence[:status] == Legion::Extensions::Scheduler::OCCURRENCE_STATUSES.fetch(:recorded)
-          end
-
-          def tasker_schedule_ids?(context:, **)
-            %i[schedule_id occurrence_id definition_version task_id].all? { |field| context[field].is_a?(Integer) && context[field].positive? }
-          end
-
-          # These optional writes require the corrected Data 1.11.28 protocol.
-          # Published 1.11.26 remains supported for ordinary and read-only work.
+          # Bound writes require the published Data 1.11.29 protocol.
           def tasker_bound_writes_available?(**)
-            Gem::Version.new(Legion::Data::VERSION) >= Gem::Version.new(Legion::Extensions::Tasker::BOUND_DATA_MINIMUM) &&
-              tasker_models::Task.respond_to?(:create_bound) && tasker_models::Task.respond_to?(:update_bound)
+            Gem::Version.new(Legion::Data::VERSION) >= Gem::Version.new(Legion::Extensions::Tasker::BOUND_DATA_MINIMUM)
           end
 
           def tasker_submission_rows(function_id:, tenant_id:, key:, **)
-            match = { idempotency_key: key }
-            match = Sequel.|(match, { bound_submission_key: key }) if tasker_models::Task.columns.include?(:bound_submission_key)
-            tasker_models::Task.where(function_id: function_id, tenant_id: tenant_id).where(match).limit(2).all
+            matches = tasker_models::Task.where(idempotency_key: key)
+            matches = matches.or(bound_submission_key: key) if tasker_models::Task.columns.include?(:bound_submission_key)
+            matches.where(function_id: function_id, tenant_id: tenant_id).limit(2).all
           end
 
           def tasker_registration(function_id:, tenant_id:, **)
@@ -361,23 +320,12 @@ module Legion
             task.slice(*tasker_models::Task::BOUND_TASK_FIELDS, :execution_token, :attempt_id)
           end
 
-          def tasker_matching_available?(**)
-            Gem::Version.new(Legion::Data::VERSION) >= Gem::Version.new(Legion::Extensions::Tasker::MATCHING_DATA_MINIMUM) &&
-              tasker_models::Task.respond_to?(:update_matching)
-          end
-
-          def tasker_task_cas_available?(**)
-            tasker_matching_available? || tasker_models::Task.db.database_type == :sqlite
-          end
-
           def tasker_compare_task(task:, values:, **)
-            return tasker_models::Task.update_matching(expected_task: tasker_guard_task(task: task), values: values) if tasker_matching_available?
-            return { success: false, changed: false, task_id: task[:id], reason: :unavailable } unless tasker_models::Task.db.database_type == :sqlite
+            if Gem::Version.new(Legion::Data::VERSION) < Gem::Version.new(Legion::Extensions::Tasker::MATCHING_DATA_MINIMUM)
+              return { success: false, changed: false, task_id: task[:id], reason: :unavailable }
+            end
 
-            selected = task.slice(:id, :status, :function_id, :tenant_id, :cancelled_at, :function_args, :payload,
-                                  :parent_id, :master_id, :relationship_id, :execution_token, :attempt_id)
-            changed = tasker_models::Task.where(selected).update(values) == 1
-            { success: changed, changed: changed, task_id: task[:id], reason: changed ? nil : :precondition_failed }
+            tasker_models::Task.update_matching(expected_task: tasker_guard_task(task: task), values: values)
           end
 
           def tasker_assignment_input!(task_id:, function_id:, relationship_id:, **)

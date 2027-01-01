@@ -10,13 +10,15 @@ gem install lex-tasker
 
 Tasker needs the shared `Legion::Data::Model` lifecycle and connected transport. It never opens a machine-local store. Data owns the database adapter and connection settings. Run Data and extension migrations before starting the actors. The standalone lookup client does not require the host.
 
-The 0.4.18 candidate retains released Data 1.11.26 and Transport 1.4.35 for ordinary/read paths. Bound creation/publication requires corrected Data 1.11.28; PG/SQLite byte-safe claim and terminal updates use Data 1.11.29. CI qualifies immutable [Data95 source](https://github.com/LegionIO/legion-data/pull/95) `08fa879fa02595b3cd628b2c6c814f6666bdaf1a`, including a full isolated PostgreSQL suite. Explicit companion directories are optional; neighboring source trees are not selected automatically.
+Tasker 0.4.19 requires published `legion-data` 1.11.29 or later and `legion-transport` 1.4.35 or later. Data supplies guarded bound writes and byte-safe Task updates on SQLite and PostgreSQL. CI runs the full suite against published dependencies, including an isolated PostgreSQL suite.
 
 `LEGION_MODE=lite` selects in-process transport. That transport is not durable and does not replace task persistence.
 
 ## Saved routing
 
-A registered source function selects active relationships with active, remotely invocable destinations. The ordinary relationship type is `chain`. A relationship may start a chain when `allow_new_chains` is true; otherwise its saved chain must match the incoming chain. Each relationship and result has a separate child identity.
+When a registered source function completes with relationship checks enabled, the host publishes `CheckSubtask`. Tasker selects persisted, active relationships with active, remotely invocable destinations. The ordinary relationship type is `chain`. A relationship may start a chain when `allow_new_chains` is true. Otherwise its saved chain must match the incoming chain. Each relationship and result has a separate child identity.
+
+Scheduler creates the occurrence Task and publishes its ID to the registered source runner, through Transformer when configured. Tasker creates only the downstream children after source completion. The original Task remains their parent. Native `schedule_id`, `occurrence_id` and `definition_version` travel as opaque metadata. Tasker needs no Scheduler gem or access to its models.
 
 Tasker preserves the saved conditions, transformation, engine, schema, engine options, target and delay. Conditions run before transformation. A transformation-only child starts at the transformer; a child with neither stage goes directly to its registered runner. The runner's routing key takes precedence over its exchange and queue prefix. Tasker does not classify business results or call another extension to decide whether a relationship may run.
 
@@ -48,13 +50,15 @@ The in-process helper `TaskManager.next_assignment(task_id:, function_id:, relat
 
 `TaskManager.submission(function_id:, tenant_id:, idempotency_key:, args:, entry_binding:)` reads the original retained Task across all statuses using the original submission key. It validates the original arguments, complete binding and saved target without sending. Matching retained native confirmation evidence returns `published: true`; missing evidence remains `published: nil, publication_status: :unknown`, including for a completed task. Missing or inaccessible original authority returns `submission_unavailable`, never permission to create or retry work.
 
-`Updater.claim_execution(task_id:, function_id:, args:, context: {})` is a native operation immediately before destination execution. A conditional queued-to-running write saves fresh `attempt_id` and `execution_token` in `Task.payload[:execution]`. Only that original confirmed winner receives `may_execute: true`. Replay and lost responses never grant execution again. The saved canonical target, final arguments, tenant, lineage, binding, cancellation and deadline must match. Data 1.11.29 supplies the PG/SQLite byte-safe Task CAS; the earlier SQLite contract remains supported. Unsupported adapters return `execution_claim_unavailable` while ordinary work retains its existing behavior.
+`Updater.claim_execution(task_id:, function_id:, args:, context: {})` is a native operation immediately before destination execution. A conditional queued-to-running write saves fresh `attempt_id` and `execution_token` in `Task.payload[:execution]`. Only that original confirmed winner receives `may_execute: true`. Replay and lost responses never grant execution again. The saved canonical target, final arguments, tenant, lineage, binding, cancellation and deadline must match. Unsupported adapters return `execution_claim_unavailable` while ordinary work retains its existing behavior.
 
 Claimed completion requires that exact attempt and token. Payload updates preserve the binding, publication evidence and execution record. Caller updates cannot manufacture these records or alter claimed canonical input. A native claim records an attempt, not completion or an external effect.
 
 `TaskManager.submit(function_id:, args: {}, context: {}, idempotency_key:)` performs a first verified native bound admission. The context carries the original complete `entry_binding` and native metadata; business arguments cannot choose its chain. Corrected Data guarded writes create one retained root and claim its first publication against the complete installed graph. Exact prior admissions return their original identity and evidence without another send, including after current definitions change. Conflicting original arguments/binding return `idempotency_conflict`.
 
-Native RabbitMQ confirmation must match the saved message, correlation, physical exchange and route and commit to the same Task payload before publication is confirmed. Local acceptance, timeouts and missing evidence remain unknown. Correlated rejection and native encryption, payload-size or quota preparation refusals retain definite nonpublication without retrying the root. A verified recorded Scheduler occurrence with an existing canonical bound envelope can adopt its original untouched queued Task once, preserving the ordinary scheduler key. Flat legacy occurrences are not promoted into bound work. Bound children retain the complete original entry binding, installed edge snapshot, registered target commitment and actual index; insertion and first-send claims use Data's native graph/parent predicates. Ordinary unbound relationships retain their existing path.
+Direct submission creates a new root or returns its existing receipt. It cannot adopt a supplied Task ID. A root request with `context[:source]` set to `'scheduler'` returns `{ success: false, created: false, reason: :scheduler_owned_root }` before any write or publication, even if the ID was omitted. Use `submission` to read any retained bound receipt without resending.
+
+Native RabbitMQ confirmation must match the saved message, correlation, physical exchange and route and commit to the same Task payload before publication is confirmed. Local acceptance, timeouts and missing evidence remain unknown. Correlated rejection and native encryption, payload-size or quota preparation refusals retain definite nonpublication without retrying the root. Bound children retain the complete original entry binding, installed edge snapshot, registered target commitment and actual index. Insertion and first-send claims use Data's native graph and parent predicates. Ordinary unbound relationships retain their existing path.
 
 Identity lasts only with the retained original authoritative Task. Recovery reads `submission` with the original key/arguments/binding; missing, moved or inaccessible authority is unavailable, never an instruction to create another Task, choose a new key or repeat an effect. This library starts no producer or managed pickup flow. Compatible status writers and actual Host pickup/remote custody remain separately qualified; no new remote claim path is supplied.
 
@@ -77,12 +81,12 @@ Runner operations accept keyword arguments, tolerate extra context and return a 
 | `CheckSubtask` | `check_subtasks(runner_class:, function:, **context)` |
 | `FetchDelayed` | `fetch(now: Time.now, **)`, `push(now: Time.now, **)` |
 | `Updater` | `update_status(task_id:, status: nil, **values)`, `claim_execution(task_id:, function_id:, args:, context: {})` |
-| `TaskManager` | `expire_queued`, `purge_old`, `graph_revision(chain_id:, tenant_id:)`, `submission(function_id:, tenant_id:, idempotency_key:, args:, entry_binding:)` |
+| `TaskManager` | `expire_queued`, `purge_old`, `graph_revision(chain_id:, tenant_id:)`, `submit(function_id:, args: {}, context: {}, idempotency_key:)`, `submission(function_id:, tenant_id:, idempotency_key:, args:, entry_binding:)` |
 | `Log` | `add_log`, `delete_log`, `delete_task_logs`, `delete_node_logs`, `delete_all` |
 
 These are ordinary task infrastructure subscriptions. Internal actors bypass business execution so persistence cannot prematurely complete the eventual target. The periodic wake uses the configured interval and only publishes a wake when eligible delayed work exists. No actor activates an application workflow.
 
-`generate_task_id(function_id:, status: 'task.queued', **values)` is the task-manager subscription's persistence helper, outside the runner catalog. It maps `delay:` to seconds and accepts arguments and payload as Ruby values or serialized JSON.
+`generate_task_id(function_id:, status: 'task.queued', **values)` is the task-manager subscription's persistence helper, outside the runner catalog. It maps `delay:` to seconds and accepts arguments and payload as Ruby values or serialized JSON. A root request with `source: 'scheduler'` receives the same `scheduler_owned_root` refusal. Relationship children may inherit that source.
 
 `purge_old(age:)` measures days; `expire_queued(age:)` measures hours. `age_seconds:` takes precedence. Purge excludes active work and tasks referenced by schedule logs or occurrences. Queued expiry only changes a row whose selected status and cancellation state still match. Limits bound the work per invocation.
 
@@ -121,7 +125,7 @@ relationships = client.find_subtasks(trigger_id: trigger.fetch(:function_id)) if
 
 ## Development
 
-The Gemfile uses guarded existing sibling or official CI companion directories when available; other dependencies resolve from published gems. Tests use native shared Data lifecycle with disposable storage and in-process transport. Run the full RSpec suite and RuboCop before publication. A local dependency does not establish a published release.
+The Gemfile resolves dependencies from published gems. Tests use native shared Data lifecycle with disposable storage and in-process transport. Run the full RSpec suite and RuboCop before publication.
 
 ## License
 

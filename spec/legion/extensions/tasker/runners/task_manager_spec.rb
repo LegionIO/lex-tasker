@@ -111,40 +111,6 @@ RSpec.describe Legion::Extensions::Tasker::Runners::TaskManager do
   end
 
   context 'with first bound admission' do
-    it 'adopts the original recorded native occurrence without replacing its ordinary key or task identity' do
-      original = fields
-      if Gem::Version.new(Legion::Data::VERSION) < Gem::Version.new('1.11.28')
-        expect(runner.submit(**original)).to include(reason: :chain_admission_unavailable)
-        next
-      end
-      models = load_scheduler_models
-      now = Time.at(Time.now.to_i)
-      schedule = models::Schedule.create(function_id: fixture[:trigger].id, name: 'example-schedule', interval: 60, definition_version: 1)
-      task = Legion::Data::Model::Task.create(function_id: fixture[:trigger].id, status: 'task.queued', tenant_id: 'tenant',
-                                              function_args: Legion::JSON.dump({ value: 1 }), idempotency_key: 'scheduler-original')
-      occurrence = models::ScheduleOccurrence.create(schedule_id: schedule.id, scheduled_at: now, recorded_at: now, task_id: task.id,
-                                                     occurrence_key: "schedule:#{schedule.id}:1:#{now.getutc.iso8601(6)}",
-                                                     status: Legion::Extensions::Scheduler::OCCURRENCE_STATUSES.fetch(:recorded))
-      context = { source: 'scheduler', tenant_id: 'tenant', entry_binding: binding, task_id: task.id, schedule_id: schedule.id,
-                  occurrence_id: occurrence.id, definition_version: 1 }
-      options = context.except(:entry_binding).merge(function_id: fixture[:trigger].id, function: 'produce', runner_class: 'Example::Source',
-                                                     chain_id: binding[:chain_id],
-                                                     runner_routing_key: 'example.source.produce', routing_key: 'example.source.produce',
-                                                     exchange: 'example', args: { value: 1 })
-      task.update(payload: Legion::JSON.dump({ message_type: 'dynamic', options: options, entry_binding: binding }))
-      received = bind_task_receiver(exchange: 'example')
-      count = Legion::Data::Model::Task.count
-      result = runner.submit(function_id: fixture[:trigger].id, args: { value: 1 }, context: context, idempotency_key: 'occurrence-original')
-      expect(result).to include(task_id: task.id, created: false, published: nil, publication_status: :unknown)
-      expect(received.pop(timeout: 1)).to include(task_id: task.id, args: { value: 1 })
-      expect(task.refresh[:idempotency_key]).to eq('scheduler-original')
-      expect(task[:bound_submission_key]).not_to be_nil
-      expect(Legion::Data::Model::Task.count).to eq(count)
-      expect(runner.submit(function_id: fixture[:trigger].id, args: { value: 1 }, context: context, idempotency_key: 'occurrence-original'))
-        .to include(task_id: task.id, created: false, publication_status: :unknown)
-      expect(received).to be_empty
-    end
-
     let(:fixture) { seed_bound_graph }
     let(:binding) do
       { chain_id: fixture[:chain].id, chain_name: fixture[:chain][:name], root_function_id: fixture[:trigger].id,
@@ -156,17 +122,55 @@ RSpec.describe Legion::Extensions::Tasker::Runners::TaskManager do
         idempotency_key: 'original-admission' }
     end
 
-    it 'holds unsupported storage or sends one guarded root without false local confirmation credit' do
+    it 'refuses direct ownership of a scheduled root without changing, replacing or publishing it' do
+      metadata = { schedule_id: 31, occurrence_id: 42, definition_version: 5 }
+      options = metadata.merge(function_id: fields[:function_id], args: fields[:args], tenant_id: 'tenant')
+      task = Legion::Data::Model::Task.create(function_id: fields[:function_id], status: 'task.queued', tenant_id: 'tenant',
+                                              payload: Legion::JSON.dump(options), function_args: Legion::JSON.dump(fields[:args]),
+                                              idempotency_key: 'original-key')
+      original = task.refresh.values.dup
+      count = Legion::Data::Model::Task.count
+      context = fields[:context].merge(metadata).merge(source: 'scheduler', task_id: task.id)
+      expect(Legion::Transport::Publisher).not_to receive(:publish)
+      [context, context.except(:task_id), context.merge(source: :scheduler)].each do |request|
+        expect(runner.submit(**fields, context: request)).to include(success: false, created: false, reason: :scheduler_owned_root)
+        expect(runner.generate_task_id(function_id: fields[:function_id], args: fields[:args], **request))
+          .to include(success: false, created: false, reason: :scheduler_owned_root)
+      end
+      expect(runner.submit(**fields, context: context.except(:source))).to include(success: false, created: false, reason: :chain_binding_mismatch)
+      expect(task.refresh.values).to eq(original)
+      expect(Legion::Data::Model::Task.count).to eq(count)
+    end
+
+    it 'reads a retained bound key with opaque schedule metadata across terminal states and detects ambiguous keys' do
+      key = Legion::Data::Model::Task.idempotency_key_for({ tasker: fields[:idempotency_key], function_id: fields[:function_id], tenant_id: 'tenant' })
+      metadata = { source: 'scheduler', schedule_id: 31, occurrence_id: 42, definition_version: 5 }
+      options = metadata.merge(function_id: fields[:function_id], function: 'produce', runner_class: 'Example::Source', args: fields[:args],
+                               tenant_id: 'tenant', chain_id: binding[:chain_id], exchange: 'example', runner_routing_key: 'example.source.produce',
+                               routing_key: 'example.source.produce', message_id: 'original-message', correlation_id: 'original-correlation')
+      evidence = options.slice(:message_id, :correlation_id, :exchange, :routing_key).merge(accepted: true, status: 'accepted')
+      payload = Legion::JSON.dump({ message_type: 'dynamic', options: options, entry_binding: binding, publication: evidence })
+      task = Legion::Data::Model::Task.create(function_id: fields[:function_id], status: 'task.completed', tenant_id: 'tenant',
+                                              function_args: Legion::JSON.dump(fields[:args]), payload: payload,
+                                              idempotency_key: 'original-key', bound_submission_key: key)
+      read = fields.except(:context).merge(entry_binding: binding, tenant_id: 'tenant')
+      expect(Legion::Transport::Publisher).not_to receive(:publish)
+      fixture[:chain].update(active: false)
+      Legion::Data::Model::Task.create(function_id: fields[:function_id], tenant_id: 'other', idempotency_key: key, status: 'task.queued')
+      Legion::Data::Model::Task.create(function_id: fixture[:action].id, tenant_id: 'tenant', idempotency_key: key, status: 'task.queued')
+      receipt = runner.submission(**read)
+      expect(receipt).to include(success: true, found: true, created: false, task_id: task.id, status: 'task.completed', publication_status: :confirmed)
+      expect(receipt[:task]).to include(payload: payload, idempotency_key: 'original-key', bound_submission_key: key)
+      Legion::Data::Model::Task.create(function_id: fields[:function_id], tenant_id: 'tenant', idempotency_key: key, status: 'task.blocked')
+      expect(runner.submission(**read)).to include(success: false, found: false, reason: :submission_ambiguous)
+      expect(runner.submit(**fields)).to include(success: false, created: false, reason: :submission_ambiguous)
+    end
+
+    it 'sends one guarded root without false local confirmation credit' do
       received = bind_task_receiver(exchange: 'example')
       original = fields
       count = Legion::Data::Model::Task.count
       result = runner.submit(**original)
-      unless Gem::Version.new(Legion::Data::VERSION) >= Gem::Version.new('1.11.28') && Legion::Data::Model::Task.respond_to?(:create_bound)
-        expect(result).to include(success: false, created: false, reason: :chain_admission_unavailable)
-        expect(Legion::Data::Model::Task.count).to eq(count)
-        expect(received).to be_empty
-        next
-      end
 
       expect(result).to include(created: true, published: nil, publication_status: :unknown, reason: :publication_unknown)
       task = Legion::Data::Model::Task[result.fetch(:task_id)]
@@ -187,10 +191,6 @@ RSpec.describe Legion::Extensions::Tasker::Runners::TaskManager do
 
     it 'retains a native payload preparation refusal without entering the publisher or retrying' do
       original = fields
-      if Gem::Version.new(Legion::Data::VERSION) < Gem::Version.new('1.11.28')
-        expect(runner.submit(**original)).to include(reason: :chain_admission_unavailable)
-        next
-      end
       expect(Legion::Transport::Publisher).not_to receive(:publish)
       Legion::Settings.with_overlay(transport: { max_payload_bytes: 1 }) do
         expect { runner.submit(**original) }.to raise_error(Legion::Transport::PayloadTooLarge)
@@ -201,10 +201,6 @@ RSpec.describe Legion::Extensions::Tasker::Runners::TaskManager do
 
     it 'retains a native confirmation timeout without another send on replay' do
       original = fields
-      if Gem::Version.new(Legion::Data::VERSION) < Gem::Version.new('1.11.28')
-        expect(runner.submit(**original)).to include(reason: :chain_admission_unavailable)
-        next
-      end
       allow(Legion::Transport::Publisher).to receive(:publish).and_return(accepted: false, status: :confirm_timeout)
       expect { runner.submit(**original) }.to raise_error(Legion::Transport::PublishRejected)
       result = runner.submit(**original)
@@ -215,10 +211,6 @@ RSpec.describe Legion::Extensions::Tasker::Runners::TaskManager do
 
     it 'retains a correlated native nack as definite nonpublication without duplicate retry' do
       original = fields
-      if Gem::Version.new(Legion::Data::VERSION) < Gem::Version.new('1.11.28')
-        expect(runner.submit(**original)).to include(reason: :chain_admission_unavailable)
-        next
-      end
       allow(Legion::Transport::Publisher).to receive(:publish) do |exchange:, envelope:, **|
         envelope.slice(:message_id, :correlation_id, :routing_key).merge(exchange: exchange.name, accepted: false, status: :nacked)
       end
@@ -229,10 +221,6 @@ RSpec.describe Legion::Extensions::Tasker::Runners::TaskManager do
 
     it 'uses the real same-statement graph predicate when membership changes at insertion' do
       original = fields
-      if Gem::Version.new(Legion::Data::VERSION) < Gem::Version.new('1.11.28')
-        expect(runner.submit(**original)).to include(reason: :chain_admission_unavailable)
-        next
-      end
       count = Legion::Data::Model::Task.count
       allow(Legion::Data::Model::Task).to receive(:create_bound).and_wrap_original do |create, **input|
         Legion::Data::Model::Relationship.create(chain_id: fixture[:chain].id, trigger_id: fixture[:trigger].id,
@@ -244,11 +232,16 @@ RSpec.describe Legion::Extensions::Tasker::Runners::TaskManager do
     end
   end
 
-  it 'loads native settings in a fresh standalone process without host injection' do
+  it 'loads the standalone runners and native settings without the Scheduler gem or host injection' do
     source = <<~RUBY
       require 'legion/settings'
       Legion::Settings.loader = Legion::Settings::Loader.new
       require 'legion/extensions/tasker/runners/task_manager'
+      require 'legion/extensions/tasker/runners/check_subtask'
+      require 'legion/extensions/tasker/runners/fetch_delayed'
+      require 'legion/extensions/tasker/runners/updater'
+      abort 'unexpected Scheduler dependency' if Gem.loaded_specs.key?('lex-scheduler')
+      abort 'unexpected Scheduler constant' if Legion::Extensions.const_defined?(:Scheduler, false)
       abort 'missing native tasker settings' unless Legion::Extensions::Tasker::Runners::TaskManager.settings[:delayed_batch_size] == 100
     RUBY
     _stdout, stderr, status = Open3.capture3('bundle', 'exec', 'ruby', '-Ilib', '-e', source)

@@ -24,18 +24,6 @@ require 'timeout'
 require 'tmpdir'
 
 module TaskerDatabaseExamples
-  def load_scheduler_models(**)
-    require 'legion/extensions/scheduler'
-    root = Gem.loaded_specs.fetch('lex-scheduler').full_gem_path
-    Legion::Data::Migration.migrate_extension(path: File.join(root, 'lib/legion/extensions/scheduler/data/migrations'),
-                                              namespace: 'Legion::Extensions::Scheduler', name: 'scheduler')
-    require 'legion/extensions/scheduler/data/models/schedule'
-    require 'legion/extensions/scheduler/data/models/schedule_occurrence'
-    models = Legion::Extensions::Scheduler::Data::Model
-    [models::Schedule, models::ScheduleOccurrence].each { |model| Legion::Data::Models.bind_model(model: model) }
-    models
-  end
-
   def with_tasker_shared_database(directory:, **)
     base = Legion::Data::Settings.default.merge(
       adapter: 'sqlite', creds: { database: File.join(directory, 'shared.sqlite') }, connected: false,

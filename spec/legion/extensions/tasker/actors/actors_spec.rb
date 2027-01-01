@@ -8,6 +8,8 @@ require 'legion/extensions/tasker/actors/fetch_delayed_push'
 require 'legion/extensions/tasker/actors/log'
 require 'legion/extensions/tasker/actors/task_manager'
 require 'legion/extensions/tasker/actors/updater'
+require 'legion/extensions/tasker/runners/check_subtask'
+require 'legion/extensions/tasker/runners/fetch_delayed'
 
 RSpec.describe 'Tasker actor policy' do
   it 'loads the native published actor SDK without starting the host or loading model-provider code' do
@@ -42,6 +44,15 @@ RSpec.describe 'Tasker actor policy' do
       expect(actor).to be < Legion::Extensions::Actors::Subscription
       expect(actor.allocate).to have_attributes(use_runner?: false, generate_task?: false, check_subtask?: false)
     end
+  end
+
+  it 'resolves the matching subscriptions and directs the wakeup timer to the delayed runner' do
+    expect(Legion::Extensions::Tasker::Actor::CheckSubtask.allocate)
+      .to have_attributes(runner_class: Legion::Extensions::Tasker::Runners::CheckSubtask, runner_function: 'check_subtasks')
+    expect(Legion::Extensions::Tasker::Actor::FetchDelayed.allocate)
+      .to have_attributes(runner_class: Legion::Extensions::Tasker::Runners::FetchDelayed, runner_function: 'fetch')
+    expect(Legion::Extensions::Tasker::Actor::FetchDelayedPush.allocate)
+      .to have_attributes(runner_class: Legion::Extensions::Tasker::Runners::FetchDelayed, runner_function: 'push')
   end
 
   it 'applies runtime overlays to each polling interval without restarting the actor' do

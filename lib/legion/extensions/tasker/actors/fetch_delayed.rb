@@ -9,10 +9,6 @@ module Legion
             'fetch'
           end
 
-          def runner_class
-            Legion::Extensions::Tasker::Runners::FetchDelayed
-          end
-
           def use_runner?
             false
           end

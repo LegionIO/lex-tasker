@@ -50,6 +50,20 @@ RSpec.describe Legion::Extensions::Tasker::Runners::Updater do
       expect(runner.claim_execution(**fields)).to include(may_execute: false, status: 'task.completed')
     end
 
+    it 'retains opaque source metadata on the original canonical receiver through claim and completion' do
+      metadata = { source: 'scheduler', schedule_id: 31, occurrence_id: 42, definition_version: 5 }
+      saved = Legion::JSON.load(task[:payload])
+      saved[:options].merge!(metadata)
+      task.update(payload: Legion::JSON.dump(saved))
+      fields = { task_id: task.id, function_id: fixture[:trigger].id, args: { value: 1 }, context: context }
+      claim = runner.claim_execution(**fields)
+      expect(claim).to include(success: true, claimed: true, may_execute: true)
+      expect(runner.update_status(task_id: task.id, status: 'task.completed', function_id: fixture[:trigger].id, tenant_id: 'tenant',
+                                  token: claim[:execution_token], attempt_id: claim[:attempt_id], results: { value: 2 })).to include(changed: true)
+      expect(runner.claim_execution(**fields)).to include(may_execute: false, status: 'task.completed')
+      expect(Legion::JSON.load(task.refresh[:payload])).to include(saved)
+    end
+
     it 'refuses forged target, scope, input and incoming attempt identities before claiming' do
       fields = { task_id: task.id, function_id: fixture[:trigger].id, args: { value: 1 }, context: context }
       [fields.merge(function_id: fixture[:action].id), fields.merge(args: { value: 2 }),
@@ -157,7 +171,7 @@ RSpec.describe Legion::Extensions::Tasker::Runners::Updater do
 
   it 'preserves serialized JSON and updates payload and arguments on the same row' do
     task = Legion::Data::Model::Task.create(status: 'task.queued')
-    payload = Legion::JSON.dump(message: 'hello')
+    payload = Legion::JSON.dump({ message: 'hello' })
     expect(runner.update_status(task_id: task.id, payload: payload, function_args: { x: 1 })).to include(changed: true)
     expect(task.refresh[:payload]).to eq(payload)
     expect(Legion::JSON.load(task[:function_args])).to eq(x: 1)

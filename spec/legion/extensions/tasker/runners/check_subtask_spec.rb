@@ -15,6 +15,76 @@ RSpec.describe Legion::Extensions::Tasker::Runners::CheckSubtask do
     @staged = bind_task_receiver(exchange: 'task')
   end
 
+  it 'continues a directly submitted root once from its completed result and saved binding' do
+    fixture = seed_bound_graph
+    manager = Legion::Extensions::Tasker::Runners::TaskManager
+    updater = Legion::Extensions::Tasker::Runners::Updater
+    chain = fixture[:chain]
+    binding = { chain_id: chain.id, chain_name: chain[:name], root_function_id: fixture[:trigger].id,
+                scope_kind: 'application', scope_ref: 'example', tenant_id: 'tenant',
+                graph_revision: manager.graph_revision(chain_id: chain.id, tenant_id: 'tenant').fetch(:graph_revision) }
+    context = { entry_binding: binding, tenant_id: 'tenant', source: 'example' }
+    fields = { function_id: fixture[:trigger].id, args: { input: 1 }, context: context }
+    count = Legion::Data::Model::Task.count
+    root = manager.submit(**fields, idempotency_key: 'direct')
+    expect(root).to include(created: true, publication_status: :unknown)
+    delivery = @received.pop(timeout: 1)
+    expect(delivery).to include(task_id: root[:task_id], function_id: fixture[:trigger].id, args: fields[:args])
+    claim = updater.claim_execution(**fields, task_id: delivery[:task_id])
+    expect(claim).to include(may_execute: true)
+    result = { value: 42 }
+    expect(updater.update_status(task_id: root[:task_id], function_id: fixture[:trigger].id, tenant_id: 'tenant',
+                                 token: claim[:execution_token], attempt_id: claim[:attempt_id], status: 'task.completed', results: result))
+      .to include(success: true, changed: true)
+    check = delivery.merge(claim.slice(:execution_token, :attempt_id)).merge(required_parent_status: 'task.completed', result: result)
+    first = runner.check_subtasks(**check)
+    expect(first).to include(success: true, created: 1, subtasks: 1)
+    child = Legion::Data::Model::Task[first[:task_ids].first]
+    expect(child.values).to include(parent_id: root[:task_id], master_id: root[:task_id], relationship_id: fixture[:relationship].id)
+    expect(Legion::JSON.load(child[:payload])).to include(entry_binding: binding)
+    expect(@received.pop(timeout: 1)).to include(task_id: child.id, function_id: fixture[:action].id, args: result)
+    expect(runner.check_subtasks(**check)).to include(created: 0, task_ids: [child.id])
+    expect(manager.submit(**fields, idempotency_key: 'direct')).to include(created: false, task_id: root[:task_id], status: 'task.completed')
+    expect(Legion::Data::Model::Task.count).to eq(count + 2)
+    expect(@received).to be_empty
+  end
+
+  it 'carries opaque occurrence metadata from a completed source through a delayed relationship and receiver claim' do
+    chain = Legion::Data::Model::Chain.create(name: 'scheduled-source')
+    fixture = seed_relationship(chain_id: chain.id, allow_new_chains: false, delay: 5)
+    parent = Legion::Data::Model::Task[fixture[:parent][:id]]
+    metadata = { schedule_id: 31, occurrence_id: 42, definition_version: 5, source: 'scheduler' }
+    options = metadata.merge(function_id: fixture[:trigger].id, function: 'produce', runner_class: 'Example::Source',
+                             tenant_id: 'tenant', chain_id: chain.id, args: { input: 1 })
+    parent.update(status: 'task.queued', tenant_id: 'tenant', payload: Legion::JSON.dump(options), function_args: Legion::JSON.dump(options[:args]))
+    updater = Legion::Extensions::Tasker::Runners::Updater
+    result = { value: 42 }
+    outcome = updater.update_status(task_id: parent.id, status: 'task.completed', tenant_id: 'tenant',
+                                    runner_outcome: options.slice(:runner_class, :function), results: result)
+    expect(outcome).to include(success: true, changed: true)
+    expect(Legion::JSON.load(outcome[:task][:payload])).to eq(options)
+    check = Legion::Transport::Messages::CheckSubtask.new(**options, task_id: parent.id, required_parent_status: 'task.completed',
+                                                                     result: result, original_args: options[:args])
+    delivery = Legion::JSON.load(check.encode_message).merge(check.headers.transform_keys(&:to_sym))
+    first = runner.check_subtasks(**delivery)
+    expect(first).to include(success: true, created: 1, subtasks: 1)
+    child = Legion::Data::Model::Task[first[:task_ids].first]
+    expect(child.values).to include(parent_id: parent.id, master_id: parent.id, relationship_id: fixture[:relationship].id, status: 'task.delayed')
+    expect(Legion::JSON.load(child[:payload])[:options]).to include(metadata)
+    expect(@received).to be_empty
+    expect(Legion::Extensions::Tasker::Runners::FetchDelayed.fetch(now: child[:created] + 5)).to include(dispatched: 1)
+    packet = @received.pop(timeout: 1)
+    expect(packet).to include(metadata.merge(task_id: child.id, function_id: fixture[:action].id, args: result, chain_id: chain.id))
+    claim = updater.claim_execution(task_id: child.id, function_id: fixture[:action].id, context: packet, args: result)
+    expect(claim).to include(success: true, may_execute: true)
+    expect(Legion::JSON.load(child.refresh[:payload])[:options]).to include(metadata)
+    expect(runner.check_subtasks(**delivery)).to include(created: 0, task_ids: [child.id])
+    expect(parent.refresh.values).to eq(outcome[:task])
+    expect(Legion::Data::Model::Task.count).to eq(2)
+    expect(@received).to be_empty
+    expect(@staged).to be_empty
+  end
+
   it 'holds a changed graph before the first child and preserves its completed root' do
     fixture = seed_bound_graph
     chain = fixture[:chain]
@@ -26,12 +96,8 @@ RSpec.describe Legion::Extensions::Tasker::Runners::CheckSubtask do
     parent.update(tenant_id: 'tenant', results: Legion::JSON.dump({ value: 42 }), payload: Legion::JSON.dump({ entry_binding: binding }))
     input = completion_options(fixture: fixture, chain_id: chain.id, required_parent_status: 'task.completed')
     control = runner.check_subtasks(**input)
-    if Gem::Version.new(Legion::Data::VERSION) >= Gem::Version.new('1.11.28')
-      expect(control).to include(success: true, created: 1, subtasks: 1)
-      expect(@received.pop(timeout: 1)).to include(parent_id: parent.id, args: { value: 42 })
-    else
-      expect(control).to include(success: false, reason: :graph_revision_unavailable, created: 0, subtasks: 0)
-    end
+    expect(control).to include(success: true, created: 1, subtasks: 1)
+    expect(@received.pop(timeout: 1)).to include(parent_id: parent.id, args: { value: 42 })
     children = Legion::Data::Model::Task.where(parent_id: parent.id).all.map(&:values)
     Legion::Data::Model::Relationship.create(chain_id: chain.id, trigger_id: fixture[:trigger].id,
                                              action_id: fixture[:action].id, active: false)
@@ -63,13 +129,11 @@ RSpec.describe Legion::Extensions::Tasker::Runners::CheckSubtask do
                 graph_revision: Legion::Extensions::Tasker::Runners::TaskManager.graph_revision(chain_id:  fixture[:chain].id,
                                                                                                 tenant_id: 'tenant')[:graph_revision] }
     parent = Legion::Data::Model::Task[fixture[:parent][:id]]
-    parent.update(tenant_id: 'tenant', results: Legion::JSON.dump(output), payload: Legion::JSON.dump({ entry_binding: binding }))
+    metadata = { schedule_id: 31, occurrence_id: 42, definition_version: 5 }
+    payload = { entry_binding: binding, message_type: 'dynamic', options: metadata }
+    parent.update(tenant_id: 'tenant', results: Legion::JSON.dump(output), payload: Legion::JSON.dump(payload))
     input = completion_options(fixture: fixture, result: output, chain_id: fixture[:chain].id, required_parent_status: 'task.completed')
     result = runner.check_subtasks(**input)
-    if Gem::Version.new(Legion::Data::VERSION) < Gem::Version.new('1.11.28')
-      expect(result).to include(success: false, created: 0, reason: :graph_revision_unavailable)
-      next
-    end
     expect(result).to include(success: true, created: 4, subtasks: 4)
     children = Legion::Data::Model::Task.where(id: result[:task_ids]).order(:id).all
     expect(children.map { |child| Legion::JSON.load(child[:payload])[:message_type] }).to eq(%w[dynamic subtask transform subtask])
@@ -79,9 +143,10 @@ RSpec.describe Legion::Extensions::Tasker::Runners::CheckSubtask do
       .to eq(['example.target.consume', 'task.subtask.conditioner', 'task.subtask.transform'])
     expect(Legion::Extensions::Tasker::Runners::FetchDelayed.fetch(now: children.last[:created] + 5)).to include(dispatched: 1)
     delayed = @staged.pop(timeout: 1)
-    expect(delayed).to include(task_id: children.last.id, conditions: predicate, transformation: mapping, engine: 'jsonpath')
+    expect(delayed).to include(metadata.merge(task_id: children.last.id, conditions: predicate, transformation: mapping, engine: 'jsonpath'))
     children.each do |child|
       packet = Legion::JSON.load(child.refresh[:payload])
+      expect(packet[:options]).to include(metadata)
       expect(packet).to include(entry_binding: binding, child_index: 0, relationship_snapshot: a_kind_of(Hash), target_revision: a_kind_of(String))
     end
     mapped = children[2]

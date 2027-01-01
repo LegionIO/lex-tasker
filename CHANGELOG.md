@@ -1,17 +1,27 @@
 # Changelog
 
+## [0.4.19] - 2027-01-01
+
+### Changed
+- Leave occurrence creation and publication with Scheduler. Tasker follows the registered source runner's completion through `CheckSubtask` and persisted relationships. It needs no Scheduler gem, models or migrations.
+- Require published Data 1.11.29 for guarded bound writes and byte-safe Task updates on SQLite and PostgreSQL. Resolve published gems in development and CI, including the isolated PostgreSQL suite.
+- Use the host's standard runner lookup for the delayed subscription. The separate wakeup timer still targets `FetchDelayed.push`.
+
+### Fixed
+- Return `scheduler_owned_root` on a direct attempt to submit a Scheduler root. Leave the original Task, keys and publication evidence unchanged and send nothing.
+- Carry schedule, occurrence and definition metadata through native child dispatch and retained receipts without consulting a schedule during publication or receiver pickup.
+
 ## [0.4.18] - 2027-01-01
 
 ### Added
 - Admit and publish a native bound root once through corrected Data guarded writes, preserving exact original receipts and unknown outcomes without duplicate sends.
 - Create bound children through the native complete-graph/parent predicate and unique submission identity, retaining original edge definitions, target commitments, child indexes and native delayed/stage routes.
-- Adopt the original queued Scheduler occurrence Task under its existing identity without replacing its ordinary idempotency key.
+- The 0.4.18 candidate included adoption of an existing queued Scheduler occurrence. Version 0.4.19 removes that path.
 - Use Data's independent byte-safe Task CAS for receiver claims, completion and actual publication evidence; later graph changes cannot veto completed effects.
 
 ### Fixed
 - Keep local acceptance and confirmation timeouts unknown, preserve native exceptions, and retain correlated definite rejection evidence separately.
-- Preserve complete native payload metadata through ordinary updates and retain published Data 1.11.26 compatibility for legacy/read paths. Guarded writes require corrected 1.11.28; PG/SQLite byte-safe claim/terminal writes use 1.11.29.
-- Qualify the actual Data95 1.11.29 source with a full isolated PostgreSQL CI suite. This package starts no producer, migration, new claim transport or managed pickup flow.
+- Preserve complete native payload metadata through ordinary updates. Test guarded writes and byte-safe claim and terminal updates against the Data 1.11.29 source in SQLite and isolated PostgreSQL CI.
 
 ## [0.4.17] - 2027-01-01
 

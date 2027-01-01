@@ -135,8 +135,6 @@ module Legion
           def tasker_claim_new(task:, payload:, function_id:, args:, context:, refusal:, **)
             return refusal.merge(status: task[:status], reason: :execution_claim_unavailable) unless task[:status] == task_status(name: :queued)
             return refusal.merge(status: task[:status], reason: :execution_claim_unavailable) if task[:execution_token] || task[:attempt_id]
-            # Exact text CAS is qualified by the native SQLite examples.
-            return refusal.merge(status: task[:status], reason: :execution_claim_unavailable) unless tasker_task_cas_available?
 
             binding = tasker_bound_binding(task: task, context: context)
             tasker_check_graph!(task: task, binding: binding) if binding
@@ -196,10 +194,9 @@ module Legion
             runner = function&.runner
             extension = runner&.extension
             return :target_unavailable unless tasker_target_eligible?(function: function, runner: runner, extension: extension, tenant_id: task[:tenant_id])
-            if payload[:target_revision] && payload[:target_revision] != tasker_target_revision(registration: { function: function, runner: runner,
-extension: extension })
-              return :target_mismatch
-            end
+
+            registration = { function: function, runner: runner, extension: extension }
+            return :target_mismatch if payload[:target_revision] && payload[:target_revision] != tasker_target_revision(registration: registration)
 
             route = tasker_target_route(target: runner.values.merge(exchange: extension[:exchange]), function: function[:name])
             return :target_mismatch unless options[:function].to_s == function[:name] && options[:runner_class] == runner[:namespace]
@@ -211,13 +208,7 @@ extension: extension })
 
           def tasker_claim_state_mismatch(task:, payload:, **)
             tasker_validate_dispatch!(task: task, dispatch: payload)
-            options = payload[:options]
-            if task[:parent_id].nil? && options[:source].to_s == 'scheduler' &&
-               !tasker_schedule_origin_matches?(task: task, context: options, pending_only: false)
-              return :schedule_mismatch
-            end
-
-            blocked = tasker_blocked_status(task: task) || tasker_blocked_status(task: options)
+            blocked = tasker_blocked_status(task: task) || tasker_blocked_status(task: payload[:options])
             return :cancelled if blocked == task_status(name: :cancelled)
             return :expired if blocked
 

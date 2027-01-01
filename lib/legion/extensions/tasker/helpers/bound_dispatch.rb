@@ -8,7 +8,7 @@ module Legion
           private
 
           def tasker_send_bound(task_id:, message:, dispatch:, pending:, queued:, **)
-            tasker_bound_send_ready!(task_id: task_id)
+            tasker_bound_refusal!(task: { id: task_id }, reason: :submission_unavailable) unless tasker_models::Task[task_id]
             type = Legion::Transport::Task::Protocol::MESSAGE_TYPES.key(dispatch[:message_type])
             result = tasker_publish(type: type, options: dispatch.fetch(:options), message: message,
                                     publication: { publisher_confirm: true, mandatory: true, return_result: true, spool: false })
@@ -57,16 +57,6 @@ module Legion
             options = tasker_stored_payload(task: task).fetch(:options)
             result = options.slice(:message_id, :correlation_id, :exchange, :routing_key).merge(accepted: false, status: status)
             tasker_store_bound_result(task: task, result: result)
-          end
-
-          def tasker_bound_send_ready!(task_id:, **)
-            task = tasker_models::Task[task_id]&.values
-            tasker_bound_refusal!(task: { id: task_id }, reason: :submission_unavailable) unless task
-            options = tasker_stored_payload(task: task).fetch(:options)
-            return unless task[:parent_id].nil? && options[:source].to_s == 'scheduler'
-            return if tasker_schedule_origin_matches?(task: task, context: options)
-
-            tasker_bound_refusal!(task: task, reason: :schedule_mismatch)
           end
 
           def tasker_restore_bound_pending(task_id:, pending:, queued:, **)

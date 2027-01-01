@@ -8,6 +8,8 @@ module Legion
         # Keep it off the catalog of business functions built from runner methods.
         module TaskPersistence
           def generate_task_id(function_id:, status: task_status(name: :queued), **opts)
+            return tasker_submit_failure(reason: :scheduler_owned_root) if tasker_scheduler_root?(context: opts)
+
             values = opts.slice(:master_id, :parent_id, :relationship_id, :task_delay, :depth, :cancelled_at, :tenant_id)
                          .merge(function_id: function_id, status: status)
             values[:task_delay] = tasker_delay_seconds(delay: opts.fetch(:task_delay, opts[:delay])).ceil if opts.key?(:delay) || opts.key?(:task_delay)
@@ -21,48 +23,22 @@ module Legion
 
           private
 
-          def tasker_submit_scheduled(context:, key:, args:, payload:, graph:, **)
-            return tasker_submit_failure(reason: :chain_admission_unavailable) unless tasker_scheduler_models
-
-            task = tasker_models::Task[context[:task_id]]&.values
-            return tasker_submit_failure(reason: :submission_unavailable) unless task
-            unless tasker_submission_matches?(task: task, args: args, entry_binding: payload[:entry_binding]) &&
-                   tasker_schedule_origin_matches?(task: task, context: context)
-              return tasker_submit_failure(reason: :idempotency_conflict, task: task)
-            end
-            unless task[:status] == task_status(name: :queued) && task[:cancelled_at].nil? && task[:bound_submission_key].nil?
-              return tasker_submit_failure(reason: :publication_unknown, task: task)
-            end
-
-            saved = tasker_stored_payload(task: task)
-            target = %i[function_id function runner_class runner_routing_key routing_key exchange args chain_id tenant_id]
-            return tasker_submit_failure(reason: :idempotency_conflict, task: task) unless saved[:options].slice(*target) == payload[:options].slice(*target)
-            if saved[:target_revision] && saved[:target_revision] != payload[:target_revision]
-              return tasker_submit_failure(reason: :target_mismatch, task: task)
-            end
-
-            adopted = saved.merge(target_revision: payload[:target_revision])
-            result = tasker_models::Task.update_bound(expected_task: tasker_guard_task(task: task), values: { payload: json_dump(adopted) },
-                                                      expected_graph: graph, bound_submission_key: key)
-            return tasker_submit_guard_failure(result: result, task: task) unless result[:success]
-
-            current = tasker_models::Task[task[:id]]&.values
-            return tasker_submit_failure(reason: :submission_unavailable, task: task) unless current
-
-            tasker_publish_root(task: current, registration: nil, created: false)
+          # Scheduler persists and publishes the source Task. Children can inherit its source.
+          def tasker_scheduler_root?(context:, **)
+            context[:source].to_s == 'scheduler' && context[:parent_id].nil? && context[:relationship_id].nil?
           end
 
-          def tasker_publish_root(task:, created:, **)
+          def tasker_publish_root(task:, **)
             dispatch = tasker_stored_payload(task: task)
             outcome = tasker_publish_bound(task: task, dispatch: dispatch, pending: task_status(name: :queued), queued: task_status(name: :queued))
             current = tasker_models::Task[task[:id]]&.values
-            return tasker_submit_failure(reason: :submission_unavailable, task: task, created: created) unless current
-            return tasker_submit_failure(reason: outcome[:reason], task: current, created: created) unless outcome[:success]
+            return tasker_submit_failure(reason: :submission_unavailable, task: task, created: true) unless current
+            return tasker_submit_failure(reason: outcome[:reason], task: current, created: true) unless outcome[:success]
 
-            tasker_submission_receipt(task: current).merge(created: created)
+            tasker_submission_receipt(task: current).merge(created: true)
           rescue Legion::Extensions::Tasker::Helpers::TaskFinder::UnsupportedDispatch => e
             handle_exception(e, level: :warn, operation: :submit_bound_root, task_id: task[:id])
-            tasker_submit_failure(reason: e.reason, task: tasker_models::Task[task[:id]]&.values || task, created: created)
+            tasker_submit_failure(reason: e.reason, task: tasker_models::Task[task[:id]]&.values || task, created: true)
           end
 
           def tasker_submit(function_id:, args:, context:, idempotency_key:, **)
@@ -70,7 +46,8 @@ module Legion
 
             tasker_submission_input!(function_id: function_id, tenant_id: context[:tenant_id], idempotency_key: idempotency_key,
                                      args: args, entry_binding: context.fetch(:entry_binding, {}))
-            return tasker_submit_failure(reason: :chain_binding_mismatch) if context[:task_id] && context[:source].to_s != 'scheduler'
+            return tasker_submit_failure(reason: :scheduler_owned_root) if tasker_scheduler_root?(context: context)
+            return tasker_submit_failure(reason: :chain_binding_mismatch) if context[:task_id]
             return tasker_submit_failure(reason: :data_unavailable) unless data_connected?
 
             binding = json_load(json_dump(context.fetch(:entry_binding, {})))
@@ -78,7 +55,7 @@ module Legion
             key = tasker_models::Task.idempotency_key_for({ tasker: idempotency_key, function_id: function_id, tenant_id: context[:tenant_id] })
             matches = tasker_submission_rows(function_id: function_id, tenant_id: context[:tenant_id], key: key)
             return tasker_submit_failure(reason: :submission_ambiguous) if matches.length > 1
-            return tasker_existing_submission(task: matches.first.values, args: args, binding: binding, context: context) if matches.length == 1
+            return tasker_existing_submission(task: matches.first.values, args: args, binding: binding) if matches.length == 1
 
             tasker_submit_new(function_id: function_id, args: args, context: context, key: key, binding: binding)
           rescue Legion::JSON::ParseError => e
@@ -86,8 +63,7 @@ module Legion
             tasker_submit_failure(reason: :chain_binding_mismatch)
           end
 
-          def tasker_existing_submission(task:, args:, binding:, context:, **)
-            return tasker_submit_failure(reason: :idempotency_conflict, task: task) if context[:task_id] && context[:task_id] != task[:id]
+          def tasker_existing_submission(task:, args:, binding:, **)
             unless tasker_submission_matches?(task: task, args: args, entry_binding: binding)
               return tasker_submit_failure(reason: :idempotency_conflict, task: task)
             end
@@ -112,15 +88,13 @@ module Legion
             return tasker_submit_failure(reason: :target_unavailable) unless registration
 
             payload = tasker_root_payload(function_id: function_id, args: args, context: context, binding: binding, registration: registration)
-            return tasker_submit_scheduled(context: context, key: key, args: args, payload: payload, graph: graph) if context[:task_id]
-
             values = { function_id: function_id, tenant_id: binding[:tenant_id], status: task_status(name: :queued),
                        function_args: json_dump(args), payload: json_dump(payload), idempotency_key: key }
             result = tasker_models::Task.create_bound(values: values, bound_submission_key: key, expected_graph: graph)
             return tasker_submit_guard_failure(result: result) unless result[:success]
-            return tasker_existing_submission(task: result[:task], args: args, binding: binding, context: context) unless result[:created]
+            return tasker_existing_submission(task: result[:task], args: args, binding: binding) unless result[:created]
 
-            tasker_publish_root(task: result[:task], registration: registration, created: true)
+            tasker_publish_root(task: result[:task])
           end
 
           def tasker_admission_mismatch(function_id:, args:, context:, binding:, **)
@@ -129,8 +103,6 @@ module Legion
             return :chain_binding_mismatch if context.key?(:chain_id) && context[:chain_id] != binding[:chain_id]
             return :chain_binding_mismatch if %i[chain_id entry_binding].any? { |key| args.key?(key) }
             return :chain_binding_mismatch if %i[parent_id master_id relationship_id].any? { |key| context[key] }
-            return :chain_binding_mismatch if context[:task_id] && !%w[scheduler].include?(context[:source].to_s)
-            return :chain_binding_mismatch if context[:source].to_s == 'scheduler' && !context[:task_id].is_a?(Integer)
             return :expired if tasker_blocked_status(task: context)
 
             nil
@@ -157,9 +129,9 @@ module Legion
             result
           end
 
-          def tasker_submit_guard_failure(result:, task: nil, **)
+          def tasker_submit_guard_failure(result:, **)
             reason = result[:reason] == :precondition_failed ? :admission_precondition_failed : :chain_admission_unavailable
-            tasker_submit_failure(reason: reason, task: task)
+            tasker_submit_failure(reason: reason)
           end
 
           def tasker_persistence_payload(options:, **)
