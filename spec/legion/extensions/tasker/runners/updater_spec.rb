@@ -262,6 +262,16 @@ RSpec.describe Legion::Extensions::Tasker::Runners::Updater do
       expect(Legion::Events).not_to have_received(:emit)
     end
 
+    it 'keeps a committed ordinary receipt when the event bus fails and rejects conflicting identity' do
+      expect(runner.update_status(**options, function_id: fixture[:action].id)).to include(changed: false, reason: :target_mismatch)
+      expect(runner.update_status(**options, attempt_id: 'other')).to include(changed: false, reason: :outcome_mismatch)
+      allow(Legion::Events).to receive(:emit).and_raise('observer unavailable')
+      expect(runner.update_status(**options, results: { value: 42 })).to include(success: true, changed: true)
+      expect(runner.update_status(**options)).to include(success: true, changed: false)
+      expect(Legion::JSON.load(task.refresh[:results])).to eq(value: 42)
+      expect(Legion::Events).to have_received(:emit).once
+    end
+
     it 'rejects stale ownership on a schema with an execution token' do
       migrate_tasker_fixture(name: 'legacy_claims')
       Legion::Data::Model::Task.where(id: task.id).update(execution_token: 'new')

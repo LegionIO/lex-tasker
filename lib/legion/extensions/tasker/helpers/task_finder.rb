@@ -51,10 +51,10 @@ module Legion
           alias tasker_find_trigger find_trigger
 
           def find_subtasks(trigger_id:, chain_id: nil, **)
-            return [] if chain_id && !tasker_models::Chain.where(id: chain_id, active: true).first
+            return [] if chain_id && !tasker_graph_chain(chain_id: chain_id)
 
             relationships = tasker_models::Relationship.task_targets(trigger_id: trigger_id)
-            relationships = relationships.select { |row| row[:chain_id] == chain_id } if chain_id
+            relationships = relationships.select { |row| row[:status] == 'active' && (!chain_id || row[:chain_id] == chain_id) }
             log.debug { "action=find_subtasks trigger_id=#{trigger_id} count=#{relationships.length}" }
             relationships.map do |values|
               values.merge(runner_routing_key: tasker_target_route(target: values, function: values[:function]))
@@ -158,47 +158,25 @@ module Legion
             return unless task[:relationship_id]
 
             relationship = Legion::Data::Model::Relationship[task[:relationship_id]]
-            return if relationship && relationship[:relationship_type] == 'chain'
+            if relationship && relationship[:relationship_type] == 'chain'
+              valid = relationship[:active] && relationship[:status] == 'active' && relationship[:action_id] == task[:function_id]
+              if relationship[:chain_id]
+                valid &&= relationship[:chain_id] == dispatch[:options][:chain_id] && tasker_graph_chain(chain_id: relationship[:chain_id])
+              end
+              tasker_bound_refusal!(task: task, reason: :chain_binding_mismatch) unless valid
+              return
+            end
 
             raise Legion::Extensions::Tasker::Helpers::TaskFinder::UnsupportedDispatch.new(task: task, reason: :unsupported_relationship_type)
           end
 
           def tasker_deliver(task:, dispatch:, graph_revision: nil, **)
-            tasker_validate_dispatch!(task: task, dispatch: dispatch)
-            model = Legion::Data::Model::Task
-            pending = task_status(name: :delayed)
-            unless task[:status] == pending
-              log.debug { "action=deliver_task task_id=#{task[:id]} status=unchanged" }
-              return false
-            end
+            return false unless task[:status] == task_status(name: :delayed)
 
-            type = Legion::Transport::Task::Protocol::MESSAGE_TYPES.key(dispatch[:message_type])
-            stage = { dynamic: :queued, subtask: :conditioner_queued, transform: :transformer_queued }.fetch(type)
-            queued = task_status(name: stage)
-            if dispatch.key?(:entry_binding)
-              outcome = tasker_publish_bound(task: task, dispatch: dispatch, pending: pending, queued: queued,
-                                             expected_revision: graph_revision)
-              return outcome[:sent] == true
-            end
-
-            target = Legion::Data::Model::Function.where(id: task[:function_id], active: true, remote_invocable: true).first
-            unless target && target.runner[:active] && target.runner.extension[:active]
-              model.where(id: task[:id], status: pending).update(status: task_status(name: :blocked))
-              log.warn("Tasker blocked unavailable destination task_id=#{task[:id]} function_id=#{task[:function_id]}")
-              return false
-            end
-            options = dispatch.fetch(:options)
-            unless options[:function_id] == target.id && options[:function].to_s == target[:name] && options[:runner_class] == target.runner[:namespace]
-              raise ArgumentError, "task #{task[:id]} has conflicting target registration"
-            end
-
-            selection = task.slice(:parent_id, :relationship_id, :tenant_id).merge(id: task[:id], status: pending, cancelled_at: nil)
-            if model.where(selection).update(status: queued).zero?
-              log.debug { "action=deliver_task task_id=#{task[:id]} status=claim_lost" }
-              return false
-            end
-
-            tasker_publish_claim(task: task, dispatch: dispatch, type: type, queued: queued, pending: pending)
+            saved = tasker_dispatch_from_task(task: task)
+            tasker_bound_refusal!(task: task, reason: :chain_binding_mismatch) unless saved == dispatch
+            tasker_validate_dispatch!(task: task, dispatch: saved)
+            tasker_deliver_saved(task: task, dispatch: saved, graph_revision: graph_revision)
           end
 
           def tasker_publish_claim(task:, dispatch:, type:, queued:, pending:, **)
@@ -266,6 +244,55 @@ module Legion
           end
 
           private
+
+          def tasker_deliver_saved(task:, dispatch:, graph_revision: nil, **)
+            model = Legion::Data::Model::Task
+            pending = task_status(name: :delayed)
+            type = Legion::Transport::Task::Protocol::MESSAGE_TYPES.key(dispatch[:message_type])
+            stage = { dynamic: :queued, subtask: :conditioner_queued, transform: :transformer_queued }.fetch(type)
+            queued = task_status(name: stage)
+            if dispatch.key?(:entry_binding)
+              outcome = tasker_publish_bound(task: task, dispatch: dispatch, pending: pending, queued: queued,
+                                             expected_revision: graph_revision)
+              return outcome[:sent] == true
+            end
+
+            registration = tasker_registration(function_id: task[:function_id], tenant_id: dispatch[:options][:tenant_id])
+            unless registration
+              model.where(id: task[:id], status: pending).update(status: task_status(name: :blocked))
+              log.warn("Tasker blocked unavailable destination task_id=#{task[:id]} function_id=#{task[:function_id]}")
+              return false
+            end
+            options = dispatch.fetch(:options)
+            unless tasker_target_matches?(options: options, registration: registration)
+              raise ArgumentError, "task #{task[:id]} has conflicting target registration"
+            end
+
+            selection = task.slice(:parent_id, :master_id, :relationship_id, :tenant_id, :function_id, :payload, :function_args, :task_delay)
+                            .merge(id: task[:id], status: pending, cancelled_at: nil)
+            if model.where(selection).update(status: queued).zero?
+              log.debug { "action=deliver_task task_id=#{task[:id]} status=claim_lost" }
+              return false
+            end
+
+            tasker_publish_claim(task: task, dispatch: dispatch, type: type, queued: queued, pending: pending)
+          end
+
+          def tasker_rule_options(edge:, parent:, **)
+            rules = edge[:options].is_a?(String) && !edge[:options].strip.empty? ? json_load(edge[:options]) : {}
+            tasker_bound_refusal!(task: parent, reason: :graph_revision_unavailable) unless rules.is_a?(Hash)
+
+            rules.slice(:schema, :engine_options)
+          end
+
+          def tasker_target_matches?(options:, registration:, **)
+            function, runner, extension = registration.values_at(:function, :runner, :extension)
+            return false unless options[:function_id] == function[:id] && options[:function] == function[:name]
+            return false unless options[:runner_class] == runner[:namespace] && (!options[:runner_id] || options[:runner_id] == runner[:id])
+
+            route = tasker_target_route(target: runner.values.merge(exchange: extension[:exchange]), function: function[:name])
+            (options[:runner_routing_key] || options[:routing_key]) == route
+          end
 
           # Bound writes require the published Data 1.11.29 protocol.
           def tasker_bound_writes_available?(**)
@@ -346,7 +373,7 @@ module Legion
 
           def tasker_assignment_candidates(task:, function_id:, relationship_id:, graph:, **)
             graph[:relationships].filter_map do |edge|
-              next unless edge[:active] && edge[:trigger_id] == task[:function_id] && edge[:action_id] == function_id
+              next unless edge[:active] && edge[:status] == 'active' && edge[:trigger_id] == task[:function_id] && edge[:action_id] == function_id
               next unless edge[:relationship_type] == 'chain'
               next if relationship_id && edge[:id] != relationship_id
 
@@ -464,10 +491,10 @@ module Legion
             end
           end
 
-          def tasker_bound_binding(task:, context: {}, **)
-            payload = tasker_stored_payload(task: task)
+          def tasker_bound_binding(task:, context: {}, payload: tasker_stored_payload(task: task), **)
             unless payload.is_a?(Hash) && payload.key?(:entry_binding)
-              if context[:entry_binding]
+              if context.key?(:entry_binding) || task[:bound_submission_key] ||
+                 (tasker_canonical_payload?(payload: payload) && payload.keys.intersect?(%i[relationship_snapshot target_revision]))
                 raise Legion::Extensions::Tasker::Helpers::TaskFinder::UnsupportedDispatch.new(task: task, reason: :chain_binding_mismatch)
               end
 
@@ -507,7 +534,7 @@ module Legion
             return task[:function_id] == binding[:root_function_id] if task[:parent_id].nil?
 
             root = task[:master_id] && tasker_models::Task[task[:master_id]]
-            return false unless root && root[:function_id] == binding[:root_function_id]
+            return false unless root && !root[:parent_id] && root[:tenant_id] == task[:tenant_id] && root[:function_id] == binding[:root_function_id]
 
             payload = tasker_stored_payload(task: root.values)
             payload.is_a?(Hash) && payload[:entry_binding] == binding
@@ -517,6 +544,7 @@ module Legion
             snapshot = tasker_graph_snapshot(chain_id: binding[:chain_id], tenant_id: binding[:tenant_id])
             reason = snapshot[:reason] unless snapshot[:success]
             reason ||= :graph_revision_mismatch if snapshot[:graph_revision] != binding[:graph_revision]
+            reason ||= :chain_binding_mismatch if snapshot.dig(:graph, :chain, :name) != binding[:chain_name]
             return snapshot unless reason
 
             raise Legion::Extensions::Tasker::Helpers::TaskFinder::UnsupportedDispatch.new(task: task, reason: reason)

@@ -86,8 +86,7 @@ module Legion
                                                      expected_graph: graph, expected_parent: parent && tasker_guard_task(task: parent))
             return { success: false, sent: false, reason: :admission_precondition_failed } unless claim[:success]
 
-            claimed = tasker_models::Task[task[:id]]&.values
-            return { success: false, sent: false, reason: :submission_unavailable } unless claimed
+            claimed = task.merge(status: task_status(name: :dispatching), payload: json_dump(payload))
 
             ready = tasker_models::Task.update_bound(expected_task: tasker_guard_task(task: claimed),
                                                      values: { status: queued, payload: claimed[:payload] }, expected_graph: graph,
@@ -106,14 +105,12 @@ module Legion
             blocked = tasker_blocked_status(task: task) || tasker_blocked_status(task: dispatch.fetch(:options))
             tasker_bound_refusal!(task: task, reason: blocked.to_sym) if blocked
 
-            snapshot = tasker_graph_snapshot(chain_id: binding[:chain_id], tenant_id: binding[:tenant_id])
-            tasker_bound_refusal!(task: task, reason: :graph_revision_unavailable) unless snapshot[:success]
-            required_revision = expected_revision || (binding[:graph_revision] if task[:parent_id].nil?)
-            tasker_bound_refusal!(task: task, reason: :graph_revision_mismatch) if required_revision && snapshot[:graph_revision] != required_revision
-            tasker_bound_refusal!(task: task, reason: :chain_binding_mismatch) unless snapshot[:graph][:chain][:name] == binding[:chain_name]
+            snapshot = tasker_check_graph!(task: task, binding: binding)
+            tasker_bound_refusal!(task: task, reason: :graph_revision_mismatch) if expected_revision && expected_revision != binding[:graph_revision]
             parent = tasker_bound_delivery_parent(task: task, dispatch: dispatch, binding: binding, snapshot: snapshot)
             registration = tasker_registration(function_id: task[:function_id], tenant_id: task[:tenant_id])
-            unless registration && dispatch[:target_revision] == tasker_target_revision(registration: registration)
+            unless registration && dispatch[:target_revision] == tasker_target_revision(registration: registration) &&
+                   tasker_target_matches?(options: dispatch[:options], registration: registration)
               tasker_bound_refusal!(task: task, reason: :target_mismatch)
             end
             graph = tasker_guard_graph(snapshot: snapshot, root_function_id: binding[:root_function_id], tenant_id: binding[:tenant_id])
@@ -136,8 +133,17 @@ module Legion
                    parent[:tenant_id] == task[:tenant_id] && tasker_bound_parent_result?(parent: parent, dispatch: dispatch)
               tasker_bound_refusal!(task: task, reason: :parent_mismatch)
             end
+            tasker_verify_child_rules!(task: task, edge: edge, parent: parent, options: dispatch[:options])
             tasker_bound_refusal!(task: task, reason: :parent_mismatch) if tasker_blocked_status(task: parent)
             parent
+          end
+
+          def tasker_verify_child_rules!(task:, edge:, parent:, options:, **)
+            rules = tasker_rule_options(edge: edge, parent: parent)
+            unless options.values_at(:conditions, :transformation, :engine) == edge.values_at(:conditions, :transformation, :engine) &&
+                   options.slice(:schema, :engine_options) == rules && task[:task_delay] == tasker_delay_seconds(delay: edge[:delay]).ceil
+              tasker_bound_refusal!(task: task, reason: :chain_binding_mismatch)
+            end
           end
 
           def tasker_bound_parent_result?(parent:, dispatch:, **)

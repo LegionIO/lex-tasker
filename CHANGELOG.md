@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.4.20] - 2027-01-01
+
+### Fixed
+- Require the original root binding for named chains and recheck the full installed graph before delayed publication. Keep standalone relationship checks independent of optional extensions.
+- Validate saved routes, rules, lineage and arguments. Hold unsupported historical dispatch controls under their original identity without sending or rewriting them.
+- Reject conflicting function and attempt identities on status receipts. Keep the committed result when an optional observer fails.
+
+### Compatibility
+- Retain Data 1.11.29 and Transport 1.4.35 as minimums. Owners must reconcile affected definitions, pending publications and destination receipts before switching those workflows. No conversion or replay runs on upgrade.
+
 ## [0.4.19] - 2027-01-01
 
 ### Changed

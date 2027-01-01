@@ -77,9 +77,11 @@ module Legion
 
               return relationships
             end
-            find_subtasks(trigger_id: trigger[:function_id]).select do |relationship|
-              relationship[:allow_new_chains] || (relationship[:chain_id] && relationship[:chain_id] == context[:chain_id])
-            end
+            # Legacy standalone edges never grant entry to a named graph.
+            rows = find_subtasks(trigger_id: trigger[:function_id])
+            tasker_bound_refusal!(task: parent, reason: :chain_binding_mismatch) if rows.any? { |row| row[:chain_id] && row[:chain_id] == context[:chain_id] }
+
+            rows.select { |row| row[:chain_id].nil? && row[:allow_new_chains] }
           end
 
           def tasker_create_child(relationship:, parent:, trigger:, result:, index:, depth:, context:, **)
@@ -109,9 +111,11 @@ module Legion
           end
 
           def tasker_child_envelope(relationship:, parent:, trigger:, result:, depth:, context:, **)
-            metadata = context.slice(*Legion::Transport::Task::Protocol::METADATA_FIELDS).except(:task_id, :message_id, :execution_token, :attempt_id)
+            metadata = context.slice(*Legion::Transport::Task::Protocol::METADATA_FIELDS).except(:task_id, :message_id, :execution_token, :attempt_id,
+                                                                                                 :chain_id)
             envelope = metadata.merge(relationship.slice(:relationship_id, :chain_id, :function_id, :function, :runner_class, :runner_id,
                                                          :runner_routing_key, :debug, :conditions, :transformation, :engine, :schema, :engine_options).compact)
+            envelope.merge!(tasker_rule_options(edge: relationship, parent: parent))
             original = context[:original_args]
             envelope.merge!(function_args: original, args: result.is_a?(Hash) ? result : context.fetch(:args, original), results: result,
                             parent_id: parent[:id], master_id: parent[:master_id] || parent[:id] || context[:master_id], depth: depth,
@@ -181,20 +185,11 @@ module Legion
             result = results.is_a?(Array) ? results.fetch(index) : results
             envelope = tasker_child_envelope(relationship: relationship, parent: parent, trigger: trigger, result: result, depth: depth,
                                              context: tasker_bound_child_context(parent: parent, context: context))
-            rules = tasker_bound_rule_options(edge: edge, parent: parent)
-            envelope = envelope.except(:schema, :engine_options, :engine).merge(rules).merge(edge.slice(:engine).compact)
             stage = tasker_stage(envelope: envelope)
             dispatch = { relationship_type: 'chain', child_index: index, entry_binding: binding, relationship_snapshot: edge,
                          target_revision: tasker_target_revision(registration: registration), message_type: stage[:message_type],
                          options: envelope.merge(routing_key: stage[:routing_key]) }
             tasker_capture_dispatch_exchange(dispatch: dispatch)
-          end
-
-          def tasker_bound_rule_options(edge:, parent:, **)
-            rules = edge[:options].is_a?(String) && !edge[:options].strip.empty? ? json_load(edge[:options]) : {}
-            tasker_bound_refusal!(task: parent, reason: :graph_revision_unavailable) unless rules.is_a?(Hash)
-
-            rules.slice(:schema, :engine_options)
           end
 
           def tasker_bound_child_values(dispatch:, parent:, depth:, key:, **)
@@ -214,7 +209,7 @@ module Legion
             deadlines = [saved[:deadline_at], context[:deadline_at], parent[:deadline_at]].compact
             deadlines = deadlines.map { |value| value.is_a?(String) ? Time.parse(value) : value }
             inherited = saved.slice(:source, :correlation_id, :schedule_id, :occurrence_id, :definition_version)
-            result = context.merge(inherited).merge(original_args: args, args: args)
+            result = context.except(:engine, :engine_options, :schema).merge(inherited).merge(original_args: args, args: args)
             result[:deadline_at] = deadlines.min unless deadlines.empty?
             result
           end
