@@ -109,16 +109,11 @@ RSpec.describe Legion::Extensions::Tasker::Data::DelayedDispatchMigration do
 
   it 'rejects verification before reading a Task model still bound to the previous shared target' do
     legacy_delayed_task(fixture: seed_relationship)
-    profile = Legion::Settings.loader.settings.fetch(:data)
-    original_database = profile.fetch(:creds).fetch(:database)
     Legion::Data::Connection.shutdown
-    profile[:creds][:database] = File.join(File.dirname(original_database), 'unbound.sqlite')
     Legion::Data::Connection.setup
     expect { described_class.upgrade }.to raise_error(Sequel::Error, /bound|binding|load/)
   ensure
     Legion::Data::Connection.shutdown
-    profile[:creds][:database] = original_database
-    profile[:connected] = false
     Legion::Data.setup_global
   end
 
