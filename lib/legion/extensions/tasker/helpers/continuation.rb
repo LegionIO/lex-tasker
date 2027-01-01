@@ -47,7 +47,7 @@ module Legion
           end
 
           def tasker_result_matches?(parent:, context:, **)
-            return true unless parent[:relationship_id] && parent[:results]
+            return true unless parent[:results] && (parent[:relationship_id] || tasker_bound_binding(task: parent))
 
             result = context.fetch(:result) { context[:results] }
             json_load(parent[:results]) == json_load(json_dump(result))
@@ -62,7 +62,17 @@ module Legion
             depth
           end
 
-          def tasker_relationships(trigger:, context:, **)
+          def tasker_relationships(trigger:, context:, parent: nil, **)
+            binding = tasker_bound_binding(task: parent, context: context) if parent
+            if binding
+              tasker_check_graph!(task: parent, binding: binding)
+              relationships = find_subtasks(trigger_id: trigger[:function_id], chain_id: binding[:chain_id])
+              return [] if relationships.empty?
+
+              # Current Data has no same-statement graph/creation guard. The
+              # completed parent stays intact until that real owner can admit a child.
+              raise Legion::Extensions::Tasker::Helpers::TaskFinder::UnsupportedDispatch.new(task: parent, reason: :graph_revision_unavailable)
+            end
             find_subtasks(trigger_id: trigger[:function_id]).select do |relationship|
               relationship[:allow_new_chains] || (relationship[:chain_id] && relationship[:chain_id] == context[:chain_id])
             end
@@ -76,7 +86,7 @@ module Legion
             delay = tasker_delay_seconds(delay: relationship[:delay])
             envelope = tasker_child_envelope(relationship: relationship, parent: parent, trigger: trigger, result: result, depth: depth, context: context)
             stage = tasker_stage(envelope: envelope)
-            dispatch = { relationship_type: relationship[:relationship_type], message_type: stage[:message_type],
+            dispatch = { relationship_type: relationship[:relationship_type], child_index: index, message_type: stage[:message_type],
                          options: envelope.merge(routing_key: stage[:routing_key]) }
             values = {
               relationship_id: relationship[:relationship_id], function_id: relationship[:function_id],
@@ -130,6 +140,14 @@ module Legion
               tasker_deliver(task: task, dispatch: tasker_dispatch_from_task(task: task))
             end
             { created: created, task: task }
+          end
+
+          private
+
+          def tasker_parent_context(parent:, context:, **)
+            return context unless tasker_bound_binding(task: parent, context: context)
+
+            context.merge(required_parent_status: context.fetch(:required_parent_status, task_status(name: :completed)))
           end
         end
       end

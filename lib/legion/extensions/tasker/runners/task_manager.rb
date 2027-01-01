@@ -15,6 +15,52 @@ module Legion
 
           include Legion::Extensions::Tasker::Helpers::TaskFinder
 
+          if Legion::Extensions.const_defined?(:Definitions, false)
+            extend Legion::Extensions::Definitions
+
+            definition :graph_revision,
+                       desc:       'Read the complete persisted native graph commitment',
+                       idempotent: true,
+                       inputs:     { chain_id: { type: :integer, required: true }, tenant_id: { type: :string, required: true, nullable: true } },
+                       outputs:    { success: { type: :boolean }, graph_revision: { type: :string }, reason: { type: :symbol } }
+
+            definition :submission,
+                       desc:       'Read the original task and retained publication evidence without sending',
+                       idempotent: true,
+                       inputs:     {
+                         function_id: { type: :integer, required: true }, tenant_id: { type: :string, required: true, nullable: true },
+                         idempotency_key: { type: :string, required: true }, args: { type: :object, required: true },
+                         entry_binding: { type: :object, required: true }
+                       },
+                       outputs:    {
+                         success: { type: :boolean }, found: { type: :boolean }, created: { type: :boolean },
+                         task_id: { type: :integer }, task: { type: :object }, status: { type: :string },
+                         published: { type: :boolean, nullable: true }, publication_status: { type: :symbol }, reason: { type: :symbol }
+                       }
+          end
+
+          def graph_revision(chain_id:, tenant_id:, **)
+            tasker_graph_snapshot(chain_id: chain_id, tenant_id: tenant_id).slice(:success, :graph_revision, :reason)
+          end
+
+          def submission(function_id:, tenant_id:, idempotency_key:, args:, entry_binding:, **)
+            tasker_submission_input!(function_id: function_id, tenant_id: tenant_id, idempotency_key: idempotency_key,
+                                     args: args, entry_binding: entry_binding)
+            return { success: false, found: false, reason: :submission_unavailable } unless data_connected?
+
+            key = tasker_models::Task.idempotency_key_for({ tasker: idempotency_key, function_id: function_id, tenant_id: tenant_id })
+            matches = tasker_models::Task.where(function_id: function_id, tenant_id: tenant_id, idempotency_key: key).limit(2).all
+            return { success: false, found: false, reason: :submission_unavailable } if matches.empty?
+            return { success: false, found: false, reason: :submission_ambiguous } if matches.length > 1
+
+            task = matches.first.values
+            unless tasker_submission_matches?(task: task, args: args, entry_binding: entry_binding)
+              return { success: false, found: false, reason: :idempotency_conflict }
+            end
+
+            tasker_submission_receipt(task: task).merge(found: true)
+          end
+
           def purge_old(age: nil, age_seconds: nil, limit: nil, status: task_status(name: :completed), now: Time.now, **)
             policy = settings.fetch(:housekeeping)
             age_seconds ||= Float(age) * 86_400 unless age.nil?

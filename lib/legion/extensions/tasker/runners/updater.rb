@@ -11,6 +11,31 @@ module Legion
 
           include Legion::Extensions::Tasker::Helpers::TaskOutcome
 
+          if Legion::Extensions.const_defined?(:Definitions, false)
+            extend Legion::Extensions::Definitions
+
+            definition :claim_execution,
+                       desc:       'Claim the original tracked receiver once immediately before execution',
+                       idempotent: true,
+                       inputs:     {
+                         task_id: { type: :integer, required: true }, function_id: { type: :integer, required: true },
+                         args: { type: :object, required: true }, context: { type: :object, default: {} }
+                       },
+                       outputs:    {
+                         success: { type: :boolean }, claimed: { type: :boolean }, may_execute: { type: :boolean },
+                         task_id: { type: :integer }, status: { type: :string }, attempt_id: { type: :string },
+                         execution_token: { type: :string }, reason: { type: :symbol }
+                       }
+          end
+
+          def claim_execution(task_id:, function_id:, args:, context: {}, **)
+            raise ArgumentError, 'task_id must be a positive Integer' unless task_id.is_a?(Integer) && task_id.positive?
+            raise ArgumentError, 'function_id must be a positive Integer' unless function_id.is_a?(Integer) && function_id.positive?
+            raise ArgumentError, 'args and context must be Hashes' unless args.is_a?(Hash) && context.is_a?(Hash)
+
+            { **tasker_claim_execution(task_id: task_id, function_id: function_id, args: args, context: context) }
+          end
+
           def update_status(task_id:, status: nil, expected_status: nil, token: nil, **opts)
             log.debug { "action=update_task task_id=#{task_id} status_supplied=#{!status.nil?}" }
             task = Legion::Data::Model::Task[task_id]
@@ -40,10 +65,13 @@ module Legion
             return { success: true, changed: false, task_id: task_id } if values.empty?
 
             selected = task.values.slice(:id, :status, :cancelled_at, :execution_token, :relationship_id)
+            if tasker_managed_payload?(task: task.values)
+              selected.merge!(task.values.slice(:payload, :function_args, :function_id, :tenant_id, :parent_id, :master_id))
+            end
             selected.merge!(task.values.slice(:function_id, :tenant_id, :attempt_id)) if event || running
             changed = Legion::Data::Model::Task.where(selected).update(values).positive?
             stored = task.refresh.values
-            tasker_report_outcome(event: event, stored: stored, expected: selected.merge(values.slice(:status, :cancelled_at))) if changed && event
+            tasker_report_outcome(event: event, stored: stored, expected: selected.merge(values)) if changed && event
             log.debug { "action=update_task task_id=#{task_id} changed=#{changed}" }
             { success: true, changed: changed, task_id: task_id, updates: changed ? values : {}, task: stored }
           end

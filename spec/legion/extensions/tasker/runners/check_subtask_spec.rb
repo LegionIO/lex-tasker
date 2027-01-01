@@ -3,6 +3,7 @@
 require 'spec_helper'
 require 'legion/extensions/tasker/runners/check_subtask'
 require 'legion/extensions/tasker/runners/fetch_delayed'
+require 'legion/extensions/tasker/runners/task_manager'
 require 'legion/transport/messages/check_subtask'
 
 RSpec.describe Legion::Extensions::Tasker::Runners::CheckSubtask do
@@ -11,6 +12,28 @@ RSpec.describe Legion::Extensions::Tasker::Runners::CheckSubtask do
   before do
     @received = bind_task_receiver(exchange: 'example')
     @staged = bind_task_receiver(exchange: 'task')
+  end
+
+  it 'holds a changed graph before the first child and preserves its completed root' do
+    fixture = seed_bound_graph
+    chain = fixture[:chain]
+    binding = { chain_id: chain.id, chain_name: chain[:name], root_function_id: fixture[:trigger].id,
+                scope_kind: 'application', scope_ref: 'example', tenant_id: 'tenant',
+                graph_revision: Legion::Extensions::Tasker::Runners::TaskManager.graph_revision(chain_id:  chain.id,
+                                                                                                tenant_id: 'tenant').fetch(:graph_revision) }
+    parent = Legion::Data::Model::Task[fixture[:parent][:id]]
+    parent.update(tenant_id: 'tenant', results: Legion::JSON.dump({ value: 42 }), payload: Legion::JSON.dump({ entry_binding: binding }))
+    input = completion_options(fixture: fixture, chain_id: chain.id, required_parent_status: 'task.completed')
+    expect(runner.check_subtasks(**input)).to include(success: false, reason: :graph_revision_unavailable, created: 0, subtasks: 0)
+    Legion::Data::Model::Relationship.create(chain_id: chain.id, trigger_id: fixture[:trigger].id,
+                                             action_id: fixture[:action].id, active: false)
+    original = parent.values.dup
+    result = runner.check_subtasks(**input)
+    expect(result).to include(success: false, status: 'task.blocked', reason: :graph_revision_mismatch, created: 0, subtasks: 0)
+    expect(parent.refresh.values).to eq(original)
+    expect(Legion::Data::Model::Task.where(parent_id: parent.id)).to be_empty
+    expect(@received).to be_empty
+    expect(@staged).to be_empty
   end
 
   it 'accepts an untracked Poll result and the host symbol function with original arguments' do
@@ -176,6 +199,12 @@ RSpec.describe Legion::Extensions::Tasker::Runners::CheckSubtask do
     messages = Timeout.timeout(5) { Array.new(2) { @received.pop } }
     expect(messages.map { |message| message[:args] }).to contain_exactly({ value: 1 }, { value: 2 })
     expect(Legion::Data::Model::Task.where(parent_id: fixture[:parent][:id]).count).to eq(2)
+    children = Legion::Data::Model::Task.where(id: first[:task_ids]).order(:id).all
+    children.each_with_index do |child, index|
+      expect(Legion::JSON.load(child[:payload])[:child_index]).to eq(index)
+      key = "task:#{fixture[:parent][:id]}:relationship:#{fixture[:relationship].id}:child:#{index}"
+      expect(child[:idempotency_key]).to eq(Legion::Data::Model::Task.idempotency_key_for(key))
+    end
   end
 
   it 'rejects the entire fanout before inserting children when the configured bound is exceeded' do

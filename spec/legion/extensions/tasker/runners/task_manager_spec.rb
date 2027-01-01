@@ -7,6 +7,106 @@ require 'legion/extensions/tasker/runners/task_manager'
 RSpec.describe Legion::Extensions::Tasker::Runners::TaskManager do
   subject(:runner) { described_class }
 
+  context 'with an installed named graph' do
+    let(:fixture) { seed_bound_graph }
+
+    it 'projects one fixed next action from the original graph without choosing ambiguous edges' do
+      chain = fixture[:chain]
+      binding = { chain_id: chain.id, chain_name: chain[:name], root_function_id: fixture[:trigger].id,
+                  scope_kind: 'application', scope_ref: 'example', tenant_id: 'tenant',
+                  graph_revision: runner.graph_revision(chain_id: chain.id, tenant_id: 'tenant').fetch(:graph_revision) }
+      task = Legion::Data::Model::Task[fixture[:parent][:id]]
+      task.update(tenant_id: 'tenant', payload: Legion::JSON.dump({ entry_binding: binding }))
+      count = Legion::Data::Model::Task.count
+      fields = { task_id: task.id, function_id: fixture[:action].id }
+      result = runner.next_assignment(**fields)
+      expect(result).to include(success: true, task_id: task.id, chain_id: chain.id, entry_binding: binding)
+      expect(result[:relationship]).to include(relationship_id: fixture[:relationship].id, function_id: fixture[:action].id,
+                                               trigger_id: fixture[:trigger].id, runner_routing_key: 'example.target.consume')
+      Legion::Data::Model::Relationship.create(chain_id: chain.id, trigger_id: fixture[:trigger].id, action_id: fixture[:action].id)
+      expect(runner.next_assignment(**fields)).to include(success: false, reason: :graph_revision_mismatch)
+      binding[:graph_revision] = runner.graph_revision(chain_id: chain.id, tenant_id: 'tenant').fetch(:graph_revision)
+      task.update(payload: Legion::JSON.dump({ entry_binding: binding }))
+      expect(runner.next_assignment(**fields)).to include(success: false, reason: :next_assignment_ambiguous)
+      expect(runner.next_assignment(**fields, relationship_id: fixture[:relationship].id)).to include(success: true)
+      fixture[:action].update(remote_invocable: false)
+      binding[:graph_revision] = runner.graph_revision(chain_id: chain.id, tenant_id: 'tenant').fetch(:graph_revision)
+      task.update(payload: Legion::JSON.dump({ entry_binding: binding }))
+      expect(runner.next_assignment(**fields)).to include(success: false, reason: :next_assignment_unavailable)
+      expect(Legion::Data::Model::Task.count).to eq(count)
+      expect(task.refresh[:status]).to eq('task.completed')
+    end
+
+    it 'commits complete membership and endpoint eligibility without using timestamps' do
+      chain_id = fixture[:chain].id
+      first = runner.graph_revision(chain_id: chain_id, tenant_id: 'tenant')
+      expect(first).to include(success: true, graph_revision: a_string_matching(/\A[0-9a-f]{64}\z/))
+      fixture[:relationship].update(updated: Time.now)
+      expect(runner.graph_revision(chain_id: chain_id, tenant_id: 'tenant')).to eq(first)
+      fixture[:relationship].update(options: Legion::JSON.dump({ threshold: 0.25 }))
+      changed = runner.graph_revision(chain_id: chain_id, tenant_id: 'tenant')
+      expect(changed[:graph_revision]).not_to eq(first[:graph_revision])
+      fixture[:relationship].update(active: false)
+      disabled = runner.graph_revision(chain_id: chain_id, tenant_id: 'tenant')
+      expect(disabled[:graph_revision]).not_to eq(changed[:graph_revision])
+      fixture[:action].runner.update(routing_key: 'example.reloaded')
+      expect(runner.graph_revision(chain_id: chain_id, tenant_id: 'tenant')[:graph_revision]).not_to eq(disabled[:graph_revision])
+    end
+
+    it 'refuses an ambiguous or inactive chain without affecting ordinary lookup' do
+      chain = fixture[:chain]
+      Legion::Data::Model::Chain.create(name: chain[:name])
+      expect(runner.graph_revision(chain_id: chain.id, tenant_id: 'tenant')).to include(success: false, reason: :graph_revision_unavailable)
+      expect(runner.find_subtasks(trigger_id: fixture[:trigger].id)).not_to be_empty
+      Legion::Data::Model::Chain.exclude(id: chain.id).delete
+      chain.update(active: false)
+      expect(runner.find_subtasks(trigger_id: fixture[:trigger].id, chain_id: chain.id)).to be_empty
+      expect(runner.find_subtasks(trigger_id: fixture[:trigger].id)).not_to be_empty
+    end
+
+    it 'retains the original binding beside canonical dispatch in native task persistence' do
+      binding = { chain_id: fixture[:chain].id, chain_name: fixture[:chain][:name], root_function_id: fixture[:trigger].id,
+                  scope_kind: 'application', scope_ref: 'example', tenant_id: 'tenant',
+                  graph_revision: runner.graph_revision(chain_id: fixture[:chain].id, tenant_id: 'tenant').fetch(:graph_revision) }
+      canonical = { message_type: 'dynamic', options: { function_id: fixture[:trigger].id, args: { value: 1 } } }
+      result = runner.generate_task_id(function_id: fixture[:trigger].id, args: { value: 1 }, payload: canonical,
+                                       chain_id: fixture[:chain].id, tenant_id: 'tenant', entry_binding: binding)
+      stored = Legion::Data::Model::Task[result.fetch(:task_id)]
+      payload = Legion::JSON.load(stored[:payload])
+      expect(payload).to include(message_type: canonical[:message_type], entry_binding: binding)
+      expect(payload[:options]).to include(canonical[:options].merge(chain_id: fixture[:chain].id, tenant_id: 'tenant'))
+      expect(stored[:tenant_id]).to eq('tenant')
+    end
+
+    it 'finds an original completed submission across changed controls without claiming or sending' do
+      binding = { chain_id: fixture[:chain].id, chain_name: fixture[:chain][:name], root_function_id: fixture[:trigger].id,
+                  scope_kind: 'application', scope_ref: 'example', tenant_id: 'tenant',
+                  graph_revision: runner.graph_revision(chain_id: fixture[:chain].id, tenant_id: 'tenant').fetch(:graph_revision) }
+      key = Legion::Data::Model::Task.idempotency_key_for({ tasker: 'original', function_id: fixture[:trigger].id, tenant_id: 'tenant' })
+      task = Legion::Data::Model::Task.create(function_id: fixture[:trigger].id, tenant_id: 'tenant', status: 'task.completed',
+                                              idempotency_key: key, function_args: Legion::JSON.dump({ value: 1 }))
+      options = { task_id: task.id, function_id: fixture[:trigger].id, function: 'produce', runner_class: 'Example::Source',
+                  runner_routing_key: 'example.source.produce', routing_key: 'example.source.produce', exchange: 'example',
+                  args: { value: 1 }, tenant_id: 'tenant', chain_id: fixture[:chain].id,
+                  message_id: 'original-message', correlation_id: 'original-correlation' }
+      task.update(payload: Legion::JSON.dump({ message_type: Legion::Transport::Task::Protocol::MESSAGE_TYPES.fetch(:dynamic),
+                                              options: options, entry_binding: binding }))
+      fixture[:chain].update(active: false)
+      fields = { function_id: fixture[:trigger].id, tenant_id: 'tenant', idempotency_key: 'original', args: { value: 1 }, entry_binding: binding }
+      expect(runner.submission(**fields)).to include(success: false, found: true, task_id: task.id, status: 'task.completed',
+                                                     published: nil, publication_status: :unknown, reason: :publication_unknown)
+      retained = options.slice(:message_id, :correlation_id, :exchange, :routing_key).merge(accepted: true, status: 'accepted')
+      payload = Legion::JSON.load(task[:payload])
+      task.update(payload: Legion::JSON.dump(payload.merge(publication: retained.merge(message_id: 'unrelated'))))
+      expect(runner.submission(**fields)).to include(published: nil, publication_status: :unknown)
+      task.update(payload: Legion::JSON.dump(payload.merge(publication: retained)))
+      expect(runner.submission(**fields)).to include(success: true, found: true, task_id: task.id, published: true, publication_status: :confirmed)
+      expect(runner.submission(**fields, args: { value: 2 })).to include(success: false, reason: :idempotency_conflict)
+      expect(runner.submission(**fields, tenant_id: 'other')).to include(success: false, found: false, reason: :submission_unavailable)
+      expect(task.refresh[:status]).to eq('task.completed')
+    end
+  end
+
   it 'loads native settings in a fresh standalone process without host injection' do
     source = <<~RUBY
       require 'legion/settings'
@@ -18,10 +118,26 @@ RSpec.describe Legion::Extensions::Tasker::Runners::TaskManager do
     expect(status.success?).to be(true), stderr
   end
 
+  it 'uses the actual optional host definitions when they load before the runner' do
+    source = <<~RUBY
+      require 'legion/settings'
+      Legion::Settings.loader = Legion::Settings::Loader.new
+      require 'legion/extensions/definitions'
+      require 'legion/extensions/tasker/runners/task_manager'
+      manager = Legion::Extensions::Tasker::Runners::TaskManager
+      %i[graph_revision submission].each do |name|
+        abort "missing actual definition for \#{name}" unless manager.definition_for(name).is_a?(Hash)
+        abort "missing public instance method for \#{name}" unless manager.public_instance_methods(false).include?(name)
+      end
+    RUBY
+    _stdout, stderr, status = Open3.capture3('bundle', 'exec', 'ruby', '-Ilib', '-e', source)
+    expect(status.success?).to be(true), stderr
+  end
+
   it 'keeps task persistence callable by the subscription without registering another job' do
     registered = runner.public_instance_methods(false) | runner.methods(false)
     expect(registered).to include(:purge_old, :expire_queued)
-    expect(registered).not_to include(:generate_task_id)
+    expect(registered).not_to include(:generate_task_id, :next_assignment)
     expect(runner.instance_methods(false)).not_to include(:generate_task_id)
     expect(runner.method(:generate_task_id).owner).to be(Legion::Extensions::Tasker::Helpers::TaskPersistence)
     receipt = runner.generate_task_id(function_id: nil, args: '{"fixture":true}', delay: 0.25)

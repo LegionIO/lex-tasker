@@ -47,6 +47,11 @@ module TaskerDatabaseExamples
       engine_options: { strict: true } }.merge(overrides)
   end
 
+  def seed_bound_graph(**attributes)
+    chain = Legion::Data::Model::Chain.create(name: 'example.workflow')
+    seed_relationship(chain_id: chain.id, allow_new_chains: false, **attributes).merge(chain: chain)
+  end
+
   def bind_task_receiver(exchange:, tenant_id: 'tenant', **)
     declaration = Legion::Transport::Exchange.declaration(name: exchange, tenant_id: tenant_id)
     channel = Legion::Transport::Connection.channel

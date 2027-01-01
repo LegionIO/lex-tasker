@@ -17,13 +17,14 @@ module Legion
             return { success: true, subtasks: 0, created: 0 } unless trigger
 
             parent = tasker_parent(task_id: opts[:task_id])
+            opts = tasker_parent_context(parent: parent, context: opts)
             blocked = tasker_parent_stop(task: parent) || tasker_parent_stop(task: opts)
             return { success: true, subtasks: 0, created: 0, status: blocked } if blocked
             unless tasker_parent_ready?(parent: parent, trigger_id: trigger[:function_id], context: opts)
               return { success: false, subtasks: 0, created: 0, reason: :parent_mismatch }
             end
 
-            relationships = tasker_relationships(trigger: trigger, context: opts)
+            relationships = tasker_relationships(trigger: trigger, parent: parent, context: opts)
             unsupported = relationships.find { |relationship| relationship[:relationship_type] != 'chain' }
             if unsupported
               log.warn "action=check_subtasks status=blocked reason=unsupported_relationship_type relationship_id=#{unsupported[:relationship_id]}"

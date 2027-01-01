@@ -2,10 +2,68 @@
 
 require 'spec_helper'
 require 'legion/extensions/tasker/runners/updater'
+require 'legion/extensions/tasker/runners/task_manager'
 require 'legion/transport/messages/task_update'
 
 RSpec.describe Legion::Extensions::Tasker::Runners::Updater do
   subject(:runner) { described_class }
+
+  context 'with a native receiver claim' do
+    let(:fixture) { seed_bound_graph }
+    let(:binding) do
+      { chain_id: fixture[:chain].id, chain_name: fixture[:chain][:name], root_function_id: fixture[:trigger].id,
+        scope_kind: 'application', scope_ref: 'example', tenant_id: 'tenant',
+        graph_revision: Legion::Extensions::Tasker::Runners::TaskManager.graph_revision(chain_id:  fixture[:chain].id,
+                                                                                        tenant_id: 'tenant').fetch(:graph_revision) }
+    end
+    let(:context) { { tenant_id: 'tenant', chain_id: fixture[:chain].id, entry_binding: binding } }
+    let(:task) do
+      row = Legion::Data::Model::Task.create(function_id: fixture[:trigger].id, status: 'task.queued', tenant_id: 'tenant',
+                                             function_args: Legion::JSON.dump({ value: 1 }))
+      options = { task_id: row.id, function_id: fixture[:trigger].id, runner_class: 'Example::Source', function: 'produce',
+                  runner_routing_key: 'example.source.produce', routing_key: 'example.source.produce', args: { value: 1 },
+                  tenant_id: 'tenant', chain_id: fixture[:chain].id }
+      row.update(payload: Legion::JSON.dump({ message_type: Legion::Transport::Task::Protocol::MESSAGE_TYPES.fetch(:dynamic),
+                                             options: options, entry_binding: binding, publication: { retained: true } }))
+    end
+
+    it 'gives one pickup execution permission and retains the same claim on replay' do
+      fields = { task_id: task.id, function_id: fixture[:trigger].id, args: { value: 1 }, context: context }
+      receipts = Array.new(2) { Thread.new { runner.claim_execution(**fields) } }.map(&:value)
+      expect(receipts.count { |receipt| receipt[:may_execute] }).to eq(1)
+      winner = receipts.find { |receipt| receipt[:may_execute] }
+      expect(winner).to include(success: true, claimed: true, status: 'task.running', attempt_id: a_kind_of(String), execution_token: a_kind_of(String))
+      expect(runner.claim_execution(**fields)).to include(may_execute: false, attempt_id: winner[:attempt_id])
+      expect(Legion::JSON.load(task.refresh[:payload])).to include(entry_binding: binding, publication: { retained: true })
+      owner = { task_id: task.id, token: winner[:execution_token], attempt_id: winner[:attempt_id],
+                function_id: fixture[:trigger].id, tenant_id: 'tenant' }
+      expect(runner.update_status(**owner, payload: { observed: true })).to include(changed: true)
+      expect(Legion::JSON.load(task.refresh[:payload])).to include(entry_binding: binding, publication: { retained: true },
+                                                                   execution: winner.slice(:attempt_id, :execution_token), observed: true)
+      expect(runner.update_status(**owner, payload: { execution: { attempt_id: 'foreign' } })).to include(changed: false, reason: :payload_mismatch)
+      wrong = { task_id: task.id, status: 'task.completed', token: 'foreign', attempt_id: winner[:attempt_id],
+                function_id: fixture[:trigger].id, tenant_id: 'tenant' }
+      expect(runner.update_status(**wrong, results: { late: true })).to include(changed: false, reason: :token_mismatch)
+      fixture[:trigger].update(name: 'changed_after_pickup')
+      receipt = { runner_class: 'Example::Source', function: 'produce', attempt_id: winner[:attempt_id] }
+      expect(runner.update_status(**wrong, token: winner[:execution_token], results: { value: 2 }, runner_outcome: receipt)).to include(changed: true)
+      expect(runner.claim_execution(**fields)).to include(may_execute: false, status: 'task.completed')
+    end
+
+    it 'refuses forged target, scope, input and incoming attempt identities before claiming' do
+      fields = { task_id: task.id, function_id: fixture[:trigger].id, args: { value: 1 }, context: context }
+      [fields.merge(function_id: fixture[:action].id), fields.merge(args: { value: 2 }),
+       fields.merge(context: context.merge(tenant_id: 'other')), fields.merge(context: context.merge(execution_token: 'parent'))].each do |invalid|
+        expect(runner.claim_execution(**invalid)).to include(success: false, claimed: false, may_execute: false)
+      end
+      expect(task.refresh[:status]).to eq('task.queued')
+      expect(Legion::JSON.load(task[:payload])).not_to have_key(:execution)
+      payload = Legion::JSON.load(task[:payload])
+      task.update(payload: Legion::JSON.dump(payload.merge(relationship_type: 'unsupported-example')))
+      expect(runner.claim_execution(**fields)).to include(success: false, claimed: false, may_execute: false, reason: :unsupported_relationship_type)
+      expect(task.refresh[:status]).to eq('task.queued')
+    end
+  end
 
   it 'acknowledges stale updates without replacing a completed task or its result' do
     task = Legion::Data::Model::Task.create(status: 'task.completed', results: '{"answer":42}')
@@ -112,6 +170,15 @@ RSpec.describe Legion::Extensions::Tasker::Runners::Updater do
     runner.update_status(task_id: task.id, status: 'task.cancelled', cancelled_at: now)
     expect(task.refresh[:status]).to eq('task.cancelled')
     expect(task[:cancelled_at]).to be_within(0.01).of(now)
+  end
+
+  it 'does not promote caller-staged business payload into native execution evidence' do
+    task = Legion::Data::Model::Task.create(status: 'task.queued')
+    caller_values = { execution: { attempt_id: 'not-issued', execution_token: 'not-issued' } }
+    expect(runner.update_status(task_id: task.id, payload: caller_values)).to include(changed: true)
+    canonical = caller_values.merge(message_type: 'dynamic', options: {})
+    expect(runner.update_status(task_id: task.id, payload: canonical)).to include(success: false, changed: false, reason: :payload_mismatch)
+    expect(Legion::JSON.load(task.refresh[:payload])).to eq(caller_values)
   end
 
   it 'finishes a timestamp-only cancellation and ignores late results, including metadata-only updates' do

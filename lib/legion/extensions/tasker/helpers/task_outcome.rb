@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'legion/extensions/tasker/helpers/task_finder'
+require 'securerandom'
 
 module Legion
   module Extensions
@@ -10,6 +11,11 @@ module Legion
           include Legion::Extensions::Tasker::Helpers::TaskFinder
 
           def tasker_update_mismatch(task:, token:, options:, running:, **)
+            mismatch = tasker_payload_mismatch(task: task.values, options: options) ||
+                       tasker_claim_update_mismatch(task: task, token: token, options: options)
+            return mismatch if mismatch
+            return if tasker_saved_claim(task: task.values)
+
             return :token_mismatch if task[:execution_token] && task[:execution_token] != token
             return unless running
 
@@ -34,11 +40,21 @@ module Legion
             return unless task[:tenant_id].nil? || task[:tenant_id] == options[:tenant_id]
             return unless tasker_execution_matches?(task: task.values, token: token, attempt_id: receipt[:attempt_id], tenant_id: options[:tenant_id])
 
-            function = task.function
-            runner = function&.runner
-            return unless runner && function[:name] == receipt[:function] && runner[:namespace] == receipt[:runner_class]
+            if tasker_saved_claim(task: task.values)
+              destination = tasker_stored_payload(task: task.values).fetch(:options)
+              function_name = destination[:function]
+              runner_class = destination[:runner_class]
+            else
+              function = task.function
+              runner = function&.runner
+              return unless runner
 
-            { task_id: task.id, runner_class: runner[:namespace], function: function[:name], tenant_id: task[:tenant_id] || options[:tenant_id],
+              function_name = function[:name]
+              runner_class = runner[:namespace]
+            end
+            return unless function_name == receipt[:function] && runner_class == receipt[:runner_class]
+
+            { task_id: task.id, runner_class: runner_class, function: function_name, tenant_id: task[:tenant_id] || options[:tenant_id],
               attempt_id: receipt[:attempt_id], outcome_code: tasker_outcome_code(receipt: receipt) }.compact
           end
 
@@ -70,10 +86,193 @@ module Legion
               status = task_status(name: :cancelled)
             end
             values[:status] = status if status
+            values = values.slice(:status, :cancelled_at) if options[:cancelled_at] && tasker_saved_claim(task: task.values)
+            values = tasker_preserve_payload(task: task, values: values)
             %i[function_args payload results].each do |column|
               values[column] = json_dump(values[column]) if values.key?(column) && !values[column].is_a?(String)
             end
             values
+          end
+
+          private
+
+          def tasker_claim_execution(task_id:, function_id:, args:, context:, **)
+            refusal = { success: false, claimed: false, may_execute: false, task_id: task_id }
+            return refusal.merge(reason: :data_unavailable) unless data_connected?
+
+            task = tasker_models::Task[task_id]&.values
+            return refusal.merge(reason: :missing) unless task
+
+            mismatch = tasker_claim_input_mismatch(task: task, function_id: function_id, args: args, context: context)
+            return refusal.merge(status: task[:status], reason: mismatch) if mismatch
+
+            payload = tasker_stored_payload(task: task)
+            return tasker_claim_replay(task: task, execution: payload[:execution]) if payload.key?(:execution)
+
+            tasker_claim_new(task: task, payload: payload, function_id: function_id, args: args, context: context, refusal: refusal)
+          rescue Legion::Extensions::Tasker::Helpers::TaskFinder::UnsupportedDispatch, Legion::JSON::ParseError => e
+            handle_exception(e, level: :warn, operation: :claim_execution, task_id: task_id)
+            reason = e.is_a?(Legion::Extensions::Tasker::Helpers::TaskFinder::UnsupportedDispatch) ? e.reason : :execution_claim_unavailable
+            { success: false, claimed: false, may_execute: false, task_id: task_id, status: task && task[:status], reason: reason }
+          end
+
+          def tasker_claim_new(task:, payload:, function_id:, args:, context:, refusal:, **)
+            return refusal.merge(status: task[:status], reason: :execution_claim_unavailable) unless task[:status] == task_status(name: :queued)
+            return refusal.merge(status: task[:status], reason: :execution_claim_unavailable) if task[:execution_token] || task[:attempt_id]
+            # Exact text CAS is qualified by the native SQLite examples.
+            return refusal.merge(status: task[:status], reason: :execution_claim_unavailable) unless tasker_models::Task.db.database_type == :sqlite
+
+            binding = tasker_bound_binding(task: task, context: context)
+            tasker_check_graph!(task: task, binding: binding) if binding
+            mismatch = tasker_claim_destination_mismatch(task: task, payload: payload)
+            return refusal.merge(status: task[:status], reason: mismatch) if mismatch
+
+            execution = { attempt_id: SecureRandom.uuid, execution_token: SecureRandom.hex(32) }
+            selection = task.slice(:id, :status, :function_id, :tenant_id, :cancelled_at, :function_args, :payload,
+                                   :parent_id, :master_id, :relationship_id)
+            changed = tasker_models::Task.where(selection).update(status:  task_status(name: :running),
+                                                                  payload: json_dump(payload.merge(execution: execution)))
+            if changed == 1
+              return { success: true, claimed: true, may_execute: true, task_id: task[:id],
+                       status: task_status(name: :running), **execution }
+            end
+            tasker_claim_after_write(task: task, payload: payload, function_id: function_id, args: args, context: context, refusal: refusal)
+          end
+
+          def tasker_claim_after_write(task:, payload:, function_id:, args:, context:, refusal:, **)
+            current = tasker_models::Task[task[:id]]&.values
+            return refusal.merge(reason: :missing) unless current
+
+            saved = tasker_stored_payload(task: current)
+            if tasker_canonical_payload?(payload: saved) && saved[:entry_binding] == payload[:entry_binding] &&
+               saved[:options] == payload[:options] &&
+               tasker_claim_input_mismatch(task: current, function_id: function_id, args: args, context: context).nil?
+              return tasker_claim_replay(task: current, execution: saved[:execution])
+            end
+
+            refusal.merge(status: current[:status], reason: :execution_claim_unavailable)
+          end
+
+          def tasker_claim_input_mismatch(task:, function_id:, args:, context:, **)
+            return :target_mismatch unless task[:function_id] == function_id
+            return :tenant_mismatch unless context[:tenant_id] == task[:tenant_id]
+            return :execution_claim_mismatch if context[:execution_token] || context[:attempt_id]
+
+            payload = tasker_stored_payload(task: task)
+            return :execution_claim_unavailable unless tasker_canonical_payload?(payload: payload)
+
+            options = payload[:options]
+            return :target_mismatch unless options[:function_id] == task[:function_id]
+            return :target_mismatch unless options[:task_id].nil? || options[:task_id] == task[:id]
+            return :tenant_mismatch unless options[:tenant_id] == task[:tenant_id]
+            return :input_mismatch unless options[:args] == json_load(json_dump(args)) && json_load(task[:function_args]) == options[:args]
+            return :lineage_mismatch unless tasker_claim_lineage_matches?(task: task, options: options, context: context)
+
+            tasker_bound_binding(task: task, context: context)
+            nil
+          end
+
+          def tasker_claim_destination_mismatch(task:, payload:, **)
+            tasker_validate_dispatch!(task: task, dispatch: payload)
+            options = payload[:options]
+            blocked = tasker_blocked_status(task: task) || tasker_blocked_status(task: options)
+            return :cancelled if blocked == task_status(name: :cancelled)
+            return :expired if blocked
+
+            function = tasker_models::Function.where(id: task[:function_id], active: true, remote_invocable: true).first
+            runner = function&.runner
+            extension = runner&.extension
+            return :target_unavailable unless tasker_target_eligible?(function: function, runner: runner, extension: extension, tenant_id: task[:tenant_id])
+
+            route = tasker_target_route(target: runner.values.merge(exchange: extension[:exchange]), function: function[:name])
+            return :target_mismatch unless options[:function].to_s == function[:name] && options[:runner_class] == runner[:namespace]
+            return :target_mismatch unless options[:runner_routing_key] == route && options[:routing_key] == route
+            return :input_unavailable unless payload[:message_type] == Legion::Transport::Task::Protocol::MESSAGE_TYPES.fetch(:dynamic)
+
+            nil
+          end
+
+          def tasker_claim_lineage_matches?(task:, options:, context:, **)
+            %i[parent_id master_id relationship_id].all? do |field|
+              options[field] == task[field] && (!context.key?(field) || context[field] == task[field])
+            end
+          end
+
+          def tasker_claim_replay(task:, execution:, **)
+            result = { success: false, claimed: false, may_execute: false, task_id: task[:id], status: task[:status],
+                       reason: :execution_claim_unavailable }
+            return result unless tasker_claim_record_valid?(execution: execution)
+
+            result.except(:reason).merge(success: true, **execution.slice(:attempt_id, :execution_token))
+          end
+
+          def tasker_saved_claim(task:, **)
+            payload = tasker_stored_payload(task: task)
+            return unless tasker_canonical_payload?(payload: payload)
+
+            payload[:execution]
+          end
+
+          def tasker_managed_payload?(task:, **)
+            payload = tasker_stored_payload(task: task)
+            tasker_canonical_payload?(payload: payload) && %i[entry_binding execution publication].any? { |key| payload.key?(key) }
+          end
+
+          def tasker_payload_mismatch(task:, options:, **)
+            payload = tasker_stored_payload(task: task)
+            if options.key?(:payload)
+              incoming = options[:payload].is_a?(String) ? json_load(options[:payload]) : options[:payload]
+              mismatch = tasker_payload_replacement_mismatch(payload: payload, incoming: incoming, managed: tasker_managed_payload?(task: task))
+              return mismatch if mismatch
+            end
+            return unless tasker_managed_payload?(task: task) && payload.key?(:execution) && options.key?(:function_args)
+
+            supplied = options[:function_args].is_a?(String) ? json_load(options[:function_args]) : options[:function_args]
+            saved = task[:function_args].is_a?(String) ? json_load(task[:function_args]) : task[:function_args]
+            :input_mismatch unless supplied == saved
+          end
+
+          def tasker_payload_replacement_mismatch(payload:, incoming:, managed:, **)
+            return :payload_mismatch if managed && !incoming.is_a?(Hash)
+            return unless incoming.is_a?(Hash)
+
+            if tasker_canonical_payload?(payload: incoming) || managed
+              altered = %i[entry_binding execution publication].any? do |key|
+                incoming.key?(key) && (!tasker_canonical_payload?(payload: payload) || !payload.key?(key) || incoming[key] != payload[key])
+              end
+              return :payload_mismatch if altered
+            end
+            return unless managed && payload.key?(:execution) && incoming.key?(:options)
+
+            :payload_mismatch unless incoming[:options] == payload[:options]
+          end
+
+          def tasker_claim_update_mismatch(task:, token:, options:, **)
+            execution = tasker_saved_claim(task: task.values)
+            return unless execution
+            return :execution_claim_unavailable unless tasker_claim_record_valid?(execution: execution)
+            return if options[:cancelled_at]
+
+            payload = tasker_stored_payload(task: task.values)
+            mismatch = tasker_claim_input_mismatch(task: task.values, function_id: task[:function_id], args: payload[:options][:args],
+                                                   context: { tenant_id: task[:tenant_id] })
+            return mismatch if mismatch
+
+            return :token_mismatch unless execution[:execution_token] == token
+            return :attempt_mismatch unless execution[:attempt_id] == options[:attempt_id]
+            return :tenant_mismatch unless task[:tenant_id] == options[:tenant_id]
+            return :target_mismatch if options.key?(:function_id) && options[:function_id] != task[:function_id]
+            return :target_mismatch unless options.key?(:function_id) || options.key?(:runner_outcome)
+
+            nil
+          end
+
+          def tasker_preserve_payload(task:, values:, **)
+            return values unless values.key?(:payload) && tasker_managed_payload?(task: task.values)
+
+            existing = tasker_stored_payload(task: task.values)
+            incoming = values[:payload].is_a?(String) ? json_load(values[:payload]) : values[:payload]
+            values.merge(payload: existing.merge(incoming))
           end
         end
       end

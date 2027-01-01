@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.4.17] - 2027-01-01
+
+### Added
+- Read complete persisted named graph commitments and original retained submissions across every task status, without publication or current-definition substitution.
+- Project an exact declared next action from retained native task/graph evidence through an in-process helper, holding ambiguity without choosing a branch or creating work.
+- Issue one native receiver attempt through a conditional SQLite Task write, retaining the original claim without execution permission on replay.
+- Retain each newly created child's actual result index beside its canonical dispatch so native readers can corroborate the original existing idempotency key.
+
+### Fixed
+- Preserve complete entry bindings, publication evidence and execution claims during task persistence and payload updates; require the saved attempt, token, target, input and tenant for claimed completion.
+- Check active bound chains, committed root results and graph changes before first child selection. Unsupported bound creation remains held while ordinary unbound relationships retain their behavior.
+- Qualify released Data 1.11.26 and Transport 1.4.35 without stale source pins or automatic sibling overrides. New root submission, guarded bound creation and producer activation are not included in this slice.
+
 ## [0.4.16] - 2026-12-31
 
 ### Fixed

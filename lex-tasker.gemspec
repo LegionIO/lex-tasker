@@ -26,9 +26,9 @@ Gem::Specification.new do |spec|
   spec.metadata['rubygems_mfa_required'] = 'true'
   spec.require_paths = ['lib']
 
-  spec.add_dependency 'legion-data',      '>= 1.11.24'
+  spec.add_dependency 'legion-data',      '>= 1.11.26'
   spec.add_dependency 'legion-json',      '>= 1.2.1'
   spec.add_dependency 'legion-logging',   '>= 1.3.2'
   spec.add_dependency 'legion-settings',  '>= 1.4.5'
-  spec.add_dependency 'legion-transport', '>= 1.4.32'
+  spec.add_dependency 'legion-transport', '>= 1.4.35'
 end
