@@ -9,7 +9,7 @@ module Legion
     module Tasker
       module Runners
         module Log
-          extend self
+          extend self # -- Runner module methods need the included helpers.
 
           include Legion::JSON::Helper
           include Legion::Logging::Helper
@@ -35,26 +35,31 @@ module Legion
 
             id = Legion::Data::Model::TaskLog.create(insert).id
 
+            log.debug { "action=add_task_log task_id=#{task_id} log_id=#{id}" }
             { success: !id.nil?, id: id }
           end
 
           def delete_log(id:, **)
             delete = Legion::Data::Model::TaskLog.where(id: id).delete
+            log.info "action=delete_task_log log_id=#{id} deleted=#{delete}"
             { success: delete.positive?, count: delete, deleted_id: id }
           end
 
           def delete_task_logs(task_id:, **)
             delete = Legion::Data::Model::TaskLog.where(task_id: task_id).delete
+            log.info "action=delete_task_logs task_id=#{task_id} deleted=#{delete}"
             { success: delete.positive?, count: delete, deleted_task_id: task_id }
           end
 
           def delete_node_logs(node_id:, **)
             delete = Legion::Data::Model::TaskLog.where(node_id: node_id).delete
+            log.info "action=delete_node_logs node_id=#{node_id} deleted=#{delete}"
             { success: delete.positive?, count: delete, deleted_node_id: node_id }
           end
 
           def delete_all(**)
             delete = Legion::Data::Model::TaskLog.dataset.delete
+            log.info "action=delete_all_task_logs deleted=#{delete}"
             { success: delete.positive?, count: delete }
           end
         end

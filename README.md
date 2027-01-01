@@ -1,6 +1,6 @@
 # lex-tasker
 
-Task lifecycle coordination for [LegionIO](https://github.com/LegionIO/LegionIO): relationship-linked children, delayed dispatch, durable publication, guarded status updates, and task housekeeping. Tasker requires a connected `legion-data` database and transport. It does not execute business functions itself.
+Task persistence and routing for [LegionIO](https://github.com/LegionIO/LegionIO). Tasker creates relationship children, publishes delayed work, records status updates, and performs task housekeeping. Business functions execute at their registered destinations.
 
 ## Installation
 
@@ -8,92 +8,124 @@ Task lifecycle coordination for [LegionIO](https://github.com/LegionIO/LegionIO)
 gem install lex-tasker
 ```
 
-Version 0.4.0 requires `legion-settings >= 1.4.5`, `legion-data >= 1.11.0`, and `legion-transport >= 1.4.32`. Actor mode requires **LegionIO >= 1.9.53** for trusted internal admission and guarded execution. Release/deploy Settings first, then Data/Transport, then Core, then Tasker and its pipeline peers. Run Data migrations through 144 before starting Tasker; existing published migrations must not be edited. The framework discovers the extension's runners, queues, and actors automatically. The standalone lookup client does not require loading Core, so the gem preserves the standard optional-Core dependency boundary.
+Tasker needs the shared `Legion::Data::Model` lifecycle and connected transport. It never opens a machine-local store. Data owns the database adapter and connection settings. Run Data and extension migrations before starting the actors. The standalone lookup client does not require the host.
 
-`LEGION_MODE=lite` uses in-process transport; Tasker still requires a real database. Lite mode is useful for integration tests but does not make the in-process broker durable.
+Tasker 0.4.19 requires published `legion-data` 1.11.29 or later and `legion-transport` 1.4.35 or later. Data supplies guarded bound writes and byte-safe Task updates on SQLite and PostgreSQL. CI runs the full suite against published dependencies, including an isolated PostgreSQL suite.
 
-## Upgrading a delayed backlog
+`LEGION_MODE=lite` selects in-process transport. That transport is not durable and does not replace task persistence.
 
-Stop Tasker consumers, relay actors, and task producers before upgrading; take a coordinated database backup. Apply Data migrations through 144 first, then let the framework run Tasker's extension migrations before activating its actors. Data 142 provides the real `task_logs` table and registered model; manually provisioned conflicting tables require operator reconciliation rather than silent schema adoption. Data 144 adds the durable execution-policy snapshot to tasks and archived tasks.
+## Saved routing
 
-Tasker migration 001 creates a rollback journal. Migration 002 transactionally converts legacy flat delayed-task payloads into canonical envelopes using only the stored child snapshot and task row—not today's relationship definitions. Existing task IDs, results/input, conditions, transformation/engine, lineage, policy, and the earliest recorded deadline are preserved. Historical relationship/task delays use their maximum, matching the previous due-time rule. The outbox key is deterministic (`task:<id>:legacy-dispatch`). No broker publication occurs during migration.
+When a registered source function completes with relationship checks enabled, the host publishes `CheckSubtask`. Tasker selects persisted, active relationships with active, remotely invocable destinations. The ordinary relationship type is `chain`. A relationship may start a chain when `allow_new_chains` is true. Otherwise its saved chain must match the incoming chain. Each relationship and result has a separate child identity.
 
-If a historical snapshot lacks required target/input/template information or contains invalid data, migration 002 reports the affected task IDs and rolls back **all** conversions and journal entries. Migration 001 remains installed, so the failed conversion can be retried without schema guards. Recover the missing fields from trusted historical records or drain those tasks using the previous Tasker release, then retry. Do not substitute changed relationship definitions or delete the failed tasks to make startup appear successful. New runtime code accepts only canonical envelopes; it does not maintain a dual-format fallback.
+Scheduler creates the occurrence Task and publishes its ID to the registered source runner, through Transformer when configured. Tasker creates only the downstream children after source completion. The original Task remains their parent. Native `schedule_id`, `occurrence_id` and `definition_version` travel as opaque metadata. Tasker needs no Scheduler gem or access to its models.
 
-Before any converted task is changed or dispatched, rolling Tasker's extension schema back restores the exact original task fields from the journal. Rollback refuses missing/modified tasks or any task with an outbox intent, leaves the data and journal intact, and identifies the blocking task. After work has advanced, use an operationally coordinated database restore rather than rolling schema versions backward. Keep the migration journal with the database backup until the release is accepted.
+Tasker preserves the saved conditions, transformation, engine, schema, engine options, target and delay. Conditions run before transformation. A transformation-only child starts at the transformer; a child with neither stage goes directly to its registered runner. The runner's routing key takes precedence over its exchange and queue prefix. Tasker does not classify business results or call another extension to decide whether a relationship may run.
 
-## Execution and durability
+New children persist the result as `Task.function_args`. The dispatch envelope keeps the original invocation in `options.function_args`, the result in `options.results`, and the destination arguments in `options.args`. Tenant, parent, root, relationship, chain and depth metadata travel through the native protocol. A child's deadline is the earliest supplied parent or message deadline. Parent execution ownership is not transferred to the child.
 
-1. A completed task emits a durable `check_subtask` continuation. Tasker queries active relationships using real Sequel models and converts every row crossing a helper boundary to a plain Hash.
-2. Each child has a deterministic identity derived from its parent task, relationship, and result-array index. The child and immediate outbox intent are committed atomically. Redelivering completion cannot create the same logical child twice, even after it finishes.
-3. One canonical envelope carries `args`, `results`, original `function_args`, target function, conditions, transformation, engine/schema/options, parent/master/chain lineage, identity, tenant, correlation, depth, and deadline. Business arguments remain separate from control metadata.
-4. Conditions run before transformations, otherwise the child goes directly to its function. Nonempty templates are meaningful; an explicitly selected engine also honors short static templates such as `{}`. Blank templates are not stages. ERB trust policy belongs to Transformer, not Tasker.
-5. Positive delays store that exact envelope on the task. Polling later atomically changes a due task to `dispatching` and records its outbox intent. Editing a relationship after child creation does not rewrite the child's payload or route. Delays are finite, nonnegative seconds, rounded up to whole seconds for storage; missing delay uses the configured default.
-6. The relay claims outbox leases, publishes with `publish!`, and acknowledges only an accepted publication. Failure releases the lease for recovery. A crash after broker acceptance but before acknowledgement can republish; downstream logical task claims and deterministic children make that redelivery safe. This is durable at-least-once handoff, not a claim of exactly-once arbitrary external effects.
+Arrays retain result fanout. New canonical payloads retain the actual `child_index`; readers can corroborate its existing parent/relationship/index digest without guessing an index for older rows. Depth and fanout limits are checked before inserting children. Untracked polls remain supported, without a persistent parent-based replay key.
 
-Cancellation and the earliest inherited deadline are checked before child creation, delayed enqueue, and publication. A cancelled/expired pending intent is marked **discarded**, never delivered, and is not reclaimed repeatedly. Core checks eligibility again before executing a target. Depth and fanout limits reject oversized continuation batches before creating their children.
+## Publication and retained history
 
-Delayed polling streams model rows, checks eligibility, then applies the configured eligible-batch limit. Long-delay rows at the front cannot starve later due rows. A large backlog with few due rows can require a full scan; rows are not eagerly materialized and broker publication is performed separately by the outbox relay.
+Children first enter `task.delayed` with their original saved `{ message_type:, options: }` envelope. A zero delay permits immediate publication. A conditional status update claims an existing pending row before `publish!`; concurrent publishers of that row cannot both claim it.
 
-## Runner and actor reference
+Tracked redeliveries reuse an existing child, including terminal children. A task key is not a universal exactly-once guarantee for concurrent first creation. Applications performing external effects must remain idempotent.
 
-All public runner methods use keyword arguments and return a Hash. Internal helpers may return other values.
+A known preparation failure or a definite `unroutable` or `nacked` rejection can return the same child to delayed status if no destination has advanced it. Confirmation timeouts, spooled messages and interrupted publications retain the queued claim. Parent redelivery and delayed polling do not send that child again. Database and broker operations are independent: queued status alone does not prove execution.
 
-| Runner | Methods | Operation |
-|---|---|---|
-| `CheckSubtask` | `check_subtasks(runner_class:, function:, task_id:, **context)` | Create/reuse relationship children and dispatch intents; returns counts and task IDs |
-| `FetchDelayed` | `fetch(now: Time.now)`, `push` | Record due dispatches or publish a confirmed poll wakeup |
-| `Outbox` | `dispatch_pending(owner: ..., limit: nil)` | Return `success`, `delivered`, `released`, and `discarded` counts |
-| `Updater` | `update_status(task_id:, status: nil, expected_status: nil, token: nil, **values)` | Guard status and JSON field updates; terminal outcomes cannot regress |
-| `TaskManager` | `expire_queued(age_seconds: nil, limit: nil)`, `recover_running(limit: nil)`, `purge_old(age_seconds: nil, limit: nil, status: nil)` | Expire stale queue work, mark abandoned execution `unknown`, or purge terminal tasks without pending continuations |
-| `Log` | `add_log`, `delete_log`, `delete_task_logs`, `delete_node_logs`, `delete_all` | Task log persistence and deletion |
+The delayed fetch and wake use bounded eligible-work queries. Future work waits until its original delay is due. Cancellation and expiry may end the wait earlier. Delivery rechecks the stored delay and deadlines. One unroutable destination does not prevent the rest of an eligible batch from being examined; the publication error is still raised.
 
-`FetchDelayedPush` periodically sends wakeups; `FetchDelayed` consumes them. `Outbox` independently polls durable intents. Stage actors bypass the generic business runner so orchestration cannot prematurely complete the eventual target task. Housekeeping functions are explicit operations; configure their invocation cadence through your deployment's scheduler.
+Ordinary delayed reads cover all tenants in the bound shared store. Each task retains its saved tenant; the process tenant setting does not filter this fleet queue. Prior specialized reservations are not resumed. Historical numeric strings such as `"30"` remain valid delays under the same finite, nonnegative normalization as numeric values.
 
-The relay maps canonical message types explicitly: `check_subtask` → CheckSubtask, `subtask` → SubTask, `task` → Task, `dynamic` → Dynamic, and `transform` → SubTask on the canonical transform route. Unknown message types fail visibly and remain recoverable rather than evaluating arbitrary class names.
+A selected unsupported relationship type returns `task.blocked`, `unsupported_relationship_type` and its relationship ID before any child is created or sent. Unsupported saved relationship types are reported and retained unchanged. Inert stored options remain on their original row; ordinary native options remain intact. Tasker does not reinterpret specialized historical types as ordinary work. Existing task IDs, payloads, lineage, receipts and uncertain send claims remain in place. Owners must qualify their receivers and saved routing before activating affected relationships; this release performs no conversion or replay.
 
-`recover_running` does not retry unknown external effects. Resolve an unknown outcome operationally before scheduling another execution. `purge_old` accepts only terminal statuses and retains tasks with pending/claimed continuation intents.
+Migrations 001 and 002 remain unchanged so existing schema receipts keep their meaning. Upgrade verifies readable historical delayed snapshots in place. Historical complete flat snapshots and canonical envelopes remain supported. A malformed snapshot fails with its task ID. The backup table is an existing shared-schema rollback journal owned through Data, not a second queue; upgrade does not manufacture backups or rewrite tasks.
+
+## Bound graph readers and receiver claims
+
+`TaskManager.graph_revision(chain_id:, tenant_id:)` hashes the complete persisted chain membership, including inactive edges, endpoint registrations, literal rules, options and routing controls. Native timestamps and function embeddings do not change it. Duplicate active chain names, missing endpoints and unsupported values return `graph_revision_unavailable`. This reader commits persisted Data fields; it does not claim coverage of process-only host definition overlays.
+
+The in-process helper `TaskManager.next_assignment(task_id:, function_id:, relationship_id: nil)` projects the exact installed next action from the producing Task's retained binding and current matching graph. It returns `relationship` with native source/action IDs, rules and registered destination. Multiple eligible edges return `next_assignment_ambiguous`; missing or inactive evidence returns unavailable. It evaluates no condition and creates or publishes nothing. It stays outside runner routes and requires no project-domain dependency. A caller with no successor does not call it.
+
+`TaskManager.submission(function_id:, tenant_id:, idempotency_key:, args:, entry_binding:)` reads the original retained Task across all statuses using the original submission key. It validates the original arguments, complete binding and saved target without sending. Matching retained native confirmation evidence returns `published: true`; missing evidence remains `published: nil, publication_status: :unknown`, including for a completed task. Missing or inaccessible original authority returns `submission_unavailable`, never permission to create or retry work.
+
+`Updater.claim_execution(task_id:, function_id:, args:, context: {})` is a native operation immediately before destination execution. A conditional queued-to-running write saves fresh `attempt_id` and `execution_token` in `Task.payload[:execution]`. Only that original confirmed winner receives `may_execute: true`. Replay and lost responses never grant execution again. The saved canonical target, final arguments, tenant, lineage, binding, cancellation and deadline must match. Unsupported adapters return `execution_claim_unavailable` while ordinary work retains its existing behavior.
+
+Claimed completion requires that exact attempt and token. Payload updates preserve the binding, publication evidence and execution record. Caller updates cannot manufacture these records or alter claimed canonical input. A native claim records an attempt, not completion or an external effect.
+
+`TaskManager.submit(function_id:, args: {}, context: {}, idempotency_key:)` performs a first verified native bound admission. The context carries the original complete `entry_binding` and native metadata; business arguments cannot choose its chain. Corrected Data guarded writes create one retained root and claim its first publication against the complete installed graph. Exact prior admissions return their original identity and evidence without another send, including after current definitions change. Conflicting original arguments/binding return `idempotency_conflict`.
+
+Direct submission creates a new root or returns its existing receipt. It cannot adopt a supplied Task ID. A root request with `context[:source]` set to `'scheduler'` returns `{ success: false, created: false, reason: :scheduler_owned_root }` before any write or publication, even if the ID was omitted. Use `submission` to read any retained bound receipt without resending.
+
+Native RabbitMQ confirmation must match the saved message, correlation, physical exchange and route and commit to the same Task payload before publication is confirmed. Local acceptance, timeouts and missing evidence remain unknown. Correlated rejection and native encryption, payload-size or quota preparation refusals retain definite nonpublication without retrying the root. Bound children retain the complete original entry binding, installed edge snapshot, registered target commitment and actual index. Insertion and first-send claims use Data's native graph and parent predicates. Ordinary unbound relationships retain their existing path.
+
+Identity lasts only with the retained original authoritative Task. Recovery reads `submission` with the original key/arguments/binding; missing, moved or inaccessible authority is unavailable, never an instruction to create another Task, choose a new key or repeat an effect. This library starts no producer or managed pickup flow. Compatible status writers and actual Host pickup/remote custody remain separately qualified; no new remote claim path is supplied.
+
+## Status updates
+
+`TaskUpdate` on `task.update` can update status, JSON fields and cancellation. A `task.running` update checks every supplied tenant, token and attempt against the saved task. Older messages that omit these fields retain their behavior on unclaimed tasks. Terminal rows cannot be rewound or have their saved arguments, payload or results replaced by a late update.
+
+A typed terminal update supplies `runner_outcome: { runner_class:, function:, attempt_id: }`, with the attempt optional. Tasker verifies the registered runner and function before writing. A non-null saved tenant must exactly equal the supplied top-level `tenant_id`; absent, null or different tenants return `outcome_mismatch`. Existing null-tenant rows and untyped updates retain their behavior. Tasker never guesses missing scope.
+
+Only a successful conditional update with matching refreshed identity and status can emit an existing process-local host outcome event. Ordinary callers use the native single-write operation; there is no application transaction or commit callback. Redelivery does not emit another outcome. Events contain identity, status and an optional validated lowercase `outcome_code`, never arguments, results or free-form errors. Observation failure is not permission to republish a task.
+
+A separate `CheckSubtask` may specify `required_parent_status: 'task.completed'`. If the update and check arrive out of order, an unfinished parent raises for the subscription's normal retry policy. Failed or cancelled parents end the branch. When a relationship parent has saved results, the supplied result must match before children are created. Matching Arrays keep their distinct child identities.
+
+## Runners and actors
+
+Runner operations accept keyword arguments, tolerate extra context and return a Hash. Implementation helpers live outside runner modules.
+
+| Runner | Operations |
+|---|---|
+| `CheckSubtask` | `check_subtasks(runner_class:, function:, **context)` |
+| `FetchDelayed` | `fetch(now: Time.now, **)`, `push(now: Time.now, **)` |
+| `Updater` | `update_status(task_id:, status: nil, **values)`, `claim_execution(task_id:, function_id:, args:, context: {})` |
+| `TaskManager` | `expire_queued`, `purge_old`, `graph_revision(chain_id:, tenant_id:)`, `submit(function_id:, args: {}, context: {}, idempotency_key:)`, `submission(function_id:, tenant_id:, idempotency_key:, args:, entry_binding:)` |
+| `Log` | `add_log`, `delete_log`, `delete_task_logs`, `delete_node_logs`, `delete_all` |
+
+These are ordinary task infrastructure subscriptions. Internal actors bypass business execution so persistence cannot prematurely complete the eventual target. The periodic wake uses the configured interval and only publishes a wake when eligible delayed work exists. No actor activates an application workflow.
+
+`generate_task_id(function_id:, status: 'task.queued', **values)` is the task-manager subscription's persistence helper, outside the runner catalog. It maps `delay:` to seconds and accepts arguments and payload as Ruby values or serialized JSON. A root request with `source: 'scheduler'` receives the same `scheduler_owned_root` refusal. Relationship children may inherit that source.
+
+`purge_old(age:)` measures days; `expire_queued(age:)` measures hours. `age_seconds:` takes precedence. Purge excludes active work and tasks referenced by schedule logs or occurrences. Queued expiry only changes a row whose selected status and cancellation state still match. Limits bound the work per invocation.
 
 ## Settings
 
-Tasker reads dynamic process-local policy from `Legion::Settings[:extensions][:tasker]` through the settings helper injected by the framework into runners and actors. Defaults are registered at boot, not on each read. Task status/route recognition uses `Legion::Transport::TaskProtocol::Helper`; message types and metadata fields use the protocol's immutable constants. Settings are not distributed storage and cannot rename persisted or wire identities.
+Dynamic process policy comes from `Legion::Settings[:extensions][:tasker]`. Protocol statuses, message types, routes and metadata retain their native identities.
 
-| Extension setting | Default |
+| Setting | Default |
 |---|---:|
 | `delayed_poll_interval_seconds` | `1` |
-| `delayed_batch_size` (eligible work per poll) | `100` |
+| `delayed_batch_size` | `100` |
 | `default_delay_seconds` | `0` |
 | `empty_templates` | `["", "{}", "[]", "null"]` |
 | `execution.max_depth` | `100` |
 | `execution.max_fanout` | `1000` |
-| `outbox.poll_interval_seconds` | `1` |
-| `housekeeping.purge_age_seconds` | `2678400` (31 days) |
+| `housekeeping.purge_age_seconds` | `2678400` |
 | `housekeeping.purge_limit` | `100` |
 | `housekeeping.queued_age_seconds` | `3600` |
-| `housekeeping.recovery_limit` | `100` |
-| `housekeeping.queued_statuses` | `queued`, `conditioner_queued`, `transformer_queued`, `dispatching` |
-| `housekeeping.prefetch` | `1` |
+| `housekeeping.recovery_limit` | `10` |
+| `housekeeping.queued_statuses` | `queued`, `conditioner_queued`, `transformer_queued` |
+| `transport.fetch_delayed_expiration_ms` | `5000` |
+| `transport.fetch_delayed_ttl_ms` | `1000` |
 
-The `transport` section of `default_settings` defines Tasker's wakeup/housekeeping/log routes, queue names, wakeup TTL, and expiration. Tasker's depth/fanout and polling settings bound local work; changing them never reclassifies persisted task or dispatch statuses. Data owns immutable dispatch status identities and local outbox lease/batch defaults under `data.task_execution.outbox` (`lease_seconds: 30`, `batch_size: 100`). Stored absolute leases, retry timestamps, idempotency expiry, and each task's persisted execution-policy snapshot remain authoritative across nodes with different settings.
+Transport owns ordinary publication policy under `transport.task_publication`. Bound first sends explicitly request publisher confirmation, mandatory routing, a return result and no spool. Debug logs expose task IDs, selected stages and counts; routine actions use info and rejected or held work uses warn. Arguments, results and execution tokens are not logged.
 
-Transport owns strict publication policy under `transport.task_publication`. The relay uses `publish!` defaults, which require publisher confirmation and mandatory routing and disable the separate transport spool because the outbox is already the durable source of truth. Canonical task statuses, terminal recognition, routes, message types, protocol version, and metadata fields are code/schema/wire contracts, not runtime configuration.
-
-## Standalone lookup client
+## Standalone client
 
 ```ruby
 require 'legion/extensions/tasker/client'
-
 client = Legion::Extensions::Tasker::Client.new
 trigger = client.find_trigger(runner_class: 'Example::Source', function: 'produce')
 relationships = client.find_subtasks(trigger_id: trigger.fetch(:function_id)) if trigger
-client.find_delayed.each { |task| puts task.fetch(:id) }
 ```
 
-The client uses configured, loaded Legion Data models and the standard settings helper with the Tasker namespace. Initialization registers defaults through Legion Settings; subsequent reads use the live settings tree. `find_delayed` returns a lazy enumerable of Hash rows. It does not fabricate a data model or silently hide a disconnected database. Tests use real Legion JSON/Logging/Settings, SQLite-backed models, the Data task-execution APIs, and in-process transport.
+`Client.new(data_model:)` accepts a model namespace. `models_class` returns that namespace or the standard Data namespace. `find_delayed` returns an Array with target metadata. Existing `tasker_find_*` aliases remain available; `tasker_find_delayed` yields raw task hashes lazily.
 
 ## Development
 
-The Gemfile can use local companion checkouts from `.ci-dependencies/<repo>` (coordinated PR CI) or sibling worktrees when each matching gemspec exists. Production dependencies retain their minimum released API versions; no Git dependencies or compatibility fallbacks are used.
+The Gemfile resolves dependencies from published gems. Tests use native shared Data lifecycle with disposable storage and in-process transport. Run the full RSpec suite and RuboCop before publication.
 
 ## License
 
