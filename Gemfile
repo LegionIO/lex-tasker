@@ -12,6 +12,7 @@ end
 
 gem 'bundler', '>= 2'
 gem 'legionio', '>= 1.9.52'
+gem 'lex-scheduler', '>= 0.4.8', require: false
 gem 'rake'
 gem 'rspec'
 gem 'rspec_junit_formatter'

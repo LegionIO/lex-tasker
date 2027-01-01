@@ -96,6 +96,22 @@ module Legion
 
           private
 
+          def tasker_update_selection(task:, verify_identity:, **)
+            selected = task.slice(:id, :status, :cancelled_at, :execution_token, :relationship_id)
+            selected.merge!(task.slice(:payload, :function_args, :function_id, :tenant_id, :parent_id, :master_id)) if tasker_managed_payload?(task: task)
+            selected.merge!(task.slice(:function_id, :tenant_id, :attempt_id)) if verify_identity
+            selected
+          end
+
+          def tasker_apply_update(task:, selected:, values:, **)
+            return { success: true, changed: tasker_models::Task.where(selected).update(values).positive? } unless tasker_managed_payload?(task: task)
+
+            result = tasker_compare_task(task: task, values: values)
+            return { success: false, changed: false } if result[:reason] == :unavailable
+
+            { success: true, changed: result[:success] && result[:changed] }
+          end
+
           def tasker_claim_execution(task_id:, function_id:, args:, context:, **)
             refusal = { success: false, claimed: false, may_execute: false, task_id: task_id }
             return refusal.merge(reason: :data_unavailable) unless data_connected?
@@ -120,7 +136,7 @@ module Legion
             return refusal.merge(status: task[:status], reason: :execution_claim_unavailable) unless task[:status] == task_status(name: :queued)
             return refusal.merge(status: task[:status], reason: :execution_claim_unavailable) if task[:execution_token] || task[:attempt_id]
             # Exact text CAS is qualified by the native SQLite examples.
-            return refusal.merge(status: task[:status], reason: :execution_claim_unavailable) unless tasker_models::Task.db.database_type == :sqlite
+            return refusal.merge(status: task[:status], reason: :execution_claim_unavailable) unless tasker_task_cas_available?
 
             binding = tasker_bound_binding(task: task, context: context)
             tasker_check_graph!(task: task, binding: binding) if binding
@@ -128,11 +144,9 @@ module Legion
             return refusal.merge(status: task[:status], reason: mismatch) if mismatch
 
             execution = { attempt_id: SecureRandom.uuid, execution_token: SecureRandom.hex(32) }
-            selection = task.slice(:id, :status, :function_id, :tenant_id, :cancelled_at, :function_args, :payload,
-                                   :parent_id, :master_id, :relationship_id)
-            changed = tasker_models::Task.where(selection).update(status:  task_status(name: :running),
-                                                                  payload: json_dump(payload.merge(execution: execution)))
-            if changed == 1
+            matched = tasker_compare_task(task: task, values: { status:  task_status(name: :running),
+                                                                payload: json_dump(payload.merge(execution: execution)) })
+            if matched[:success] && matched[:changed]
               return { success: true, claimed: true, may_execute: true, task_id: task[:id],
                        status: task_status(name: :running), **execution }
             end
@@ -173,21 +187,39 @@ module Legion
           end
 
           def tasker_claim_destination_mismatch(task:, payload:, **)
-            tasker_validate_dispatch!(task: task, dispatch: payload)
+            mismatch = tasker_claim_state_mismatch(task: task, payload: payload)
+            return mismatch if mismatch
+
             options = payload[:options]
-            blocked = tasker_blocked_status(task: task) || tasker_blocked_status(task: options)
-            return :cancelled if blocked == task_status(name: :cancelled)
-            return :expired if blocked
 
             function = tasker_models::Function.where(id: task[:function_id], active: true, remote_invocable: true).first
             runner = function&.runner
             extension = runner&.extension
             return :target_unavailable unless tasker_target_eligible?(function: function, runner: runner, extension: extension, tenant_id: task[:tenant_id])
+            if payload[:target_revision] && payload[:target_revision] != tasker_target_revision(registration: { function: function, runner: runner,
+extension: extension })
+              return :target_mismatch
+            end
 
             route = tasker_target_route(target: runner.values.merge(exchange: extension[:exchange]), function: function[:name])
             return :target_mismatch unless options[:function].to_s == function[:name] && options[:runner_class] == runner[:namespace]
             return :target_mismatch unless options[:runner_routing_key] == route && options[:routing_key] == route
             return :input_unavailable unless payload[:message_type] == Legion::Transport::Task::Protocol::MESSAGE_TYPES.fetch(:dynamic)
+
+            nil
+          end
+
+          def tasker_claim_state_mismatch(task:, payload:, **)
+            tasker_validate_dispatch!(task: task, dispatch: payload)
+            options = payload[:options]
+            if task[:parent_id].nil? && options[:source].to_s == 'scheduler' &&
+               !tasker_schedule_origin_matches?(task: task, context: options, pending_only: false)
+              return :schedule_mismatch
+            end
+
+            blocked = tasker_blocked_status(task: task) || tasker_blocked_status(task: options)
+            return :cancelled if blocked == task_status(name: :cancelled)
+            return :expired if blocked
 
             nil
           end
@@ -215,7 +247,7 @@ module Legion
 
           def tasker_managed_payload?(task:, **)
             payload = tasker_stored_payload(task: task)
-            tasker_canonical_payload?(payload: payload) && %i[entry_binding execution publication].any? { |key| payload.key?(key) }
+            tasker_canonical_payload?(payload: payload) && Legion::Extensions::Tasker::PAYLOAD_METADATA.any? { |key| payload.key?(key) }
           end
 
           def tasker_payload_mismatch(task:, options:, **)
@@ -237,7 +269,7 @@ module Legion
             return unless incoming.is_a?(Hash)
 
             if tasker_canonical_payload?(payload: incoming) || managed
-              altered = %i[entry_binding execution publication].any? do |key|
+              altered = Legion::Extensions::Tasker::PAYLOAD_METADATA.any? do |key|
                 incoming.key?(key) && (!tasker_canonical_payload?(payload: payload) || !payload.key?(key) || incoming[key] != payload[key])
               end
               return :payload_mismatch if altered

@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.4.18] - 2027-01-01
+
+### Added
+- Admit and publish a native bound root once through corrected Data guarded writes, preserving exact original receipts and unknown outcomes without duplicate sends.
+- Create bound children through the native complete-graph/parent predicate and unique submission identity, retaining original edge definitions, target commitments, child indexes and native delayed/stage routes.
+- Adopt the original queued Scheduler occurrence Task under its existing identity without replacing its ordinary idempotency key.
+- Use Data's independent byte-safe Task CAS for receiver claims, completion and actual publication evidence; later graph changes cannot veto completed effects.
+
+### Fixed
+- Keep local acceptance and confirmation timeouts unknown, preserve native exceptions, and retain correlated definite rejection evidence separately.
+- Preserve complete native payload metadata through ordinary updates and retain published Data 1.11.26 compatibility for legacy/read paths. Guarded writes require corrected 1.11.28; PG/SQLite byte-safe claim/terminal writes use 1.11.29.
+- Qualify the actual Data95 1.11.29 source with a full isolated PostgreSQL CI suite. This package starts no producer, migration, new claim transport or managed pickup flow.
+
 ## [0.4.17] - 2027-01-01
 
 ### Added

@@ -21,6 +21,10 @@ module Legion
           end
 
           def tasker_dispatch_from_task(task:, payload: tasker_stored_payload(task: task), **)
+            if payload.is_a?(Hash) && payload.key?(:entry_binding) && !tasker_canonical_payload?(payload: payload)
+              raise Legion::Extensions::Tasker::Helpers::TaskFinder::UnsupportedDispatch.new(task: task, reason: :unsupported_dispatch)
+            end
+
             if tasker_canonical_payload?(payload: payload)
               # 0.4.0 envelopes can also carry an event key. Only the message goes to Transport.
               payload.fetch(:message_type)

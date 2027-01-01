@@ -101,9 +101,146 @@ RSpec.describe Legion::Extensions::Tasker::Runners::TaskManager do
       expect(runner.submission(**fields)).to include(published: nil, publication_status: :unknown)
       task.update(payload: Legion::JSON.dump(payload.merge(publication: retained)))
       expect(runner.submission(**fields)).to include(success: true, found: true, task_id: task.id, published: true, publication_status: :confirmed)
+      context = { tenant_id: 'tenant', entry_binding: binding }
+      expect(runner.submit(function_id: fixture[:trigger].id, args: { value: 1 }, context: context, idempotency_key: 'original'))
+        .to include(success: true, created: false, task_id: task.id, published: true, publication_status: :confirmed)
       expect(runner.submission(**fields, args: { value: 2 })).to include(success: false, reason: :idempotency_conflict)
       expect(runner.submission(**fields, tenant_id: 'other')).to include(success: false, found: false, reason: :submission_unavailable)
       expect(task.refresh[:status]).to eq('task.completed')
+    end
+  end
+
+  context 'with first bound admission' do
+    it 'adopts the original recorded native occurrence without replacing its ordinary key or task identity' do
+      original = fields
+      if Gem::Version.new(Legion::Data::VERSION) < Gem::Version.new('1.11.28')
+        expect(runner.submit(**original)).to include(reason: :chain_admission_unavailable)
+        next
+      end
+      models = load_scheduler_models
+      now = Time.at(Time.now.to_i)
+      schedule = models::Schedule.create(function_id: fixture[:trigger].id, name: 'example-schedule', interval: 60, definition_version: 1)
+      task = Legion::Data::Model::Task.create(function_id: fixture[:trigger].id, status: 'task.queued', tenant_id: 'tenant',
+                                              function_args: Legion::JSON.dump({ value: 1 }), idempotency_key: 'scheduler-original')
+      occurrence = models::ScheduleOccurrence.create(schedule_id: schedule.id, scheduled_at: now, recorded_at: now, task_id: task.id,
+                                                     occurrence_key: "schedule:#{schedule.id}:1:#{now.getutc.iso8601(6)}",
+                                                     status: Legion::Extensions::Scheduler::OCCURRENCE_STATUSES.fetch(:recorded))
+      context = { source: 'scheduler', tenant_id: 'tenant', entry_binding: binding, task_id: task.id, schedule_id: schedule.id,
+                  occurrence_id: occurrence.id, definition_version: 1 }
+      options = context.except(:entry_binding).merge(function_id: fixture[:trigger].id, function: 'produce', runner_class: 'Example::Source',
+                                                     chain_id: binding[:chain_id],
+                                                     runner_routing_key: 'example.source.produce', routing_key: 'example.source.produce',
+                                                     exchange: 'example', args: { value: 1 })
+      task.update(payload: Legion::JSON.dump({ message_type: 'dynamic', options: options, entry_binding: binding }))
+      received = bind_task_receiver(exchange: 'example')
+      count = Legion::Data::Model::Task.count
+      result = runner.submit(function_id: fixture[:trigger].id, args: { value: 1 }, context: context, idempotency_key: 'occurrence-original')
+      expect(result).to include(task_id: task.id, created: false, published: nil, publication_status: :unknown)
+      expect(received.pop(timeout: 1)).to include(task_id: task.id, args: { value: 1 })
+      expect(task.refresh[:idempotency_key]).to eq('scheduler-original')
+      expect(task[:bound_submission_key]).not_to be_nil
+      expect(Legion::Data::Model::Task.count).to eq(count)
+      expect(runner.submit(function_id: fixture[:trigger].id, args: { value: 1 }, context: context, idempotency_key: 'occurrence-original'))
+        .to include(task_id: task.id, created: false, publication_status: :unknown)
+      expect(received).to be_empty
+    end
+
+    let(:fixture) { seed_bound_graph }
+    let(:binding) do
+      { chain_id: fixture[:chain].id, chain_name: fixture[:chain][:name], root_function_id: fixture[:trigger].id,
+        scope_kind: 'application', scope_ref: 'example', tenant_id: 'tenant',
+        graph_revision: runner.graph_revision(chain_id: fixture[:chain].id, tenant_id: 'tenant').fetch(:graph_revision) }
+    end
+    let(:fields) do
+      { function_id: fixture[:trigger].id, args: { value: 1 }, context: { entry_binding: binding, tenant_id: 'tenant', source: 'example' },
+        idempotency_key: 'original-admission' }
+    end
+
+    it 'holds unsupported storage or sends one guarded root without false local confirmation credit' do
+      received = bind_task_receiver(exchange: 'example')
+      original = fields
+      count = Legion::Data::Model::Task.count
+      result = runner.submit(**original)
+      unless Gem::Version.new(Legion::Data::VERSION) >= Gem::Version.new('1.11.28') && Legion::Data::Model::Task.respond_to?(:create_bound)
+        expect(result).to include(success: false, created: false, reason: :chain_admission_unavailable)
+        expect(Legion::Data::Model::Task.count).to eq(count)
+        expect(received).to be_empty
+        next
+      end
+
+      expect(result).to include(created: true, published: nil, publication_status: :unknown, reason: :publication_unknown)
+      task = Legion::Data::Model::Task[result.fetch(:task_id)]
+      expect(received.pop(timeout: 1)).to include(task_id: task.id, args: { value: 1 }, function_id: fixture[:trigger].id)
+      expect(Legion::JSON.load(task[:payload])).to include(entry_binding: binding)
+      expect(runner.submit(**fields)).to include(created: false, task_id: task.id, published: nil, publication_status: :unknown)
+      expect(Legion::Data::Model::Task.count).to eq(count + 1)
+      expect(received).to be_empty
+    end
+
+    it 'refuses a changed graph before new root creation' do
+      original = fields
+      fixture[:relationship].update(conditions: '{"all":[]}')
+      count = Legion::Data::Model::Task.count
+      expect(runner.submit(**original)).to include(success: false, created: false, reason: :graph_revision_mismatch)
+      expect(Legion::Data::Model::Task.count).to eq(count)
+    end
+
+    it 'retains a native payload preparation refusal without entering the publisher or retrying' do
+      original = fields
+      if Gem::Version.new(Legion::Data::VERSION) < Gem::Version.new('1.11.28')
+        expect(runner.submit(**original)).to include(reason: :chain_admission_unavailable)
+        next
+      end
+      expect(Legion::Transport::Publisher).not_to receive(:publish)
+      Legion::Settings.with_overlay(transport: { max_payload_bytes: 1 }) do
+        expect { runner.submit(**original) }.to raise_error(Legion::Transport::PayloadTooLarge)
+      end
+      expect(runner.submit(**original)).to include(created: false, published: false, publication_status: :not_published,
+                                                   reason: :payload_too_large)
+    end
+
+    it 'retains a native confirmation timeout without another send on replay' do
+      original = fields
+      if Gem::Version.new(Legion::Data::VERSION) < Gem::Version.new('1.11.28')
+        expect(runner.submit(**original)).to include(reason: :chain_admission_unavailable)
+        next
+      end
+      allow(Legion::Transport::Publisher).to receive(:publish).and_return(accepted: false, status: :confirm_timeout)
+      expect { runner.submit(**original) }.to raise_error(Legion::Transport::PublishRejected)
+      result = runner.submit(**original)
+      expect(result).to include(created: false, published: nil, publication_status: :unknown)
+      expect(Legion::Data::Model::Task[result[:task_id]][:status]).to eq('task.queued')
+      expect(Legion::Transport::Publisher).to have_received(:publish).once
+    end
+
+    it 'retains a correlated native nack as definite nonpublication without duplicate retry' do
+      original = fields
+      if Gem::Version.new(Legion::Data::VERSION) < Gem::Version.new('1.11.28')
+        expect(runner.submit(**original)).to include(reason: :chain_admission_unavailable)
+        next
+      end
+      allow(Legion::Transport::Publisher).to receive(:publish) do |exchange:, envelope:, **|
+        envelope.slice(:message_id, :correlation_id, :routing_key).merge(exchange: exchange.name, accepted: false, status: :nacked)
+      end
+      expect { runner.submit(**original) }.to raise_error(Legion::Transport::PublishRejected)
+      expect(runner.submit(**original)).to include(created: false, published: false, publication_status: :not_published)
+      expect(Legion::Transport::Publisher).to have_received(:publish).once
+    end
+
+    it 'uses the real same-statement graph predicate when membership changes at insertion' do
+      original = fields
+      if Gem::Version.new(Legion::Data::VERSION) < Gem::Version.new('1.11.28')
+        expect(runner.submit(**original)).to include(reason: :chain_admission_unavailable)
+        next
+      end
+      count = Legion::Data::Model::Task.count
+      allow(Legion::Data::Model::Task).to receive(:create_bound).and_wrap_original do |create, **input|
+        Legion::Data::Model::Relationship.create(chain_id: fixture[:chain].id, trigger_id: fixture[:trigger].id,
+                                                 action_id: fixture[:action].id, active: false)
+        create.call(**input)
+      end
+      expect(runner.submit(**original)).to include(success: false, created: false, reason: :admission_precondition_failed)
+      expect(Legion::Data::Model::Task.count).to eq(count)
     end
   end
 
@@ -125,7 +262,7 @@ RSpec.describe Legion::Extensions::Tasker::Runners::TaskManager do
       require 'legion/extensions/definitions'
       require 'legion/extensions/tasker/runners/task_manager'
       manager = Legion::Extensions::Tasker::Runners::TaskManager
-      %i[graph_revision submission].each do |name|
+      %i[submit graph_revision submission].each do |name|
         abort "missing actual definition for \#{name}" unless manager.definition_for(name).is_a?(Hash)
         abort "missing public instance method for \#{name}" unless manager.public_instance_methods(false).include?(name)
       end

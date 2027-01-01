@@ -18,6 +18,15 @@ module Legion
           if Legion::Extensions.const_defined?(:Definitions, false)
             extend Legion::Extensions::Definitions
 
+            definition :submit,
+                       desc:       'Admit one original bound root and publish its saved native envelope once',
+                       idempotent: true,
+                       inputs:     { function_id: { type: :integer, required: true }, args: { type: :object, default: {} },
+                                 context: { type: :object, default: {} }, idempotency_key: { type: :string, required: true } },
+                       outputs:    { success: { type: :boolean }, created: { type: :boolean }, task_id: { type: :integer },
+                                  task: { type: :object }, status: { type: :string }, published: { type: :boolean, nullable: true },
+                                  publication_status: { type: :symbol }, reason: { type: :symbol } }
+
             definition :graph_revision,
                        desc:       'Read the complete persisted native graph commitment',
                        idempotent: true,
@@ -43,13 +52,17 @@ module Legion
             tasker_graph_snapshot(chain_id: chain_id, tenant_id: tenant_id).slice(:success, :graph_revision, :reason)
           end
 
+          def submit(function_id:, idempotency_key:, args: {}, context: {}, **)
+            { **tasker_submit(function_id: function_id, args: args, context: context, idempotency_key: idempotency_key) }
+          end
+
           def submission(function_id:, tenant_id:, idempotency_key:, args:, entry_binding:, **)
             tasker_submission_input!(function_id: function_id, tenant_id: tenant_id, idempotency_key: idempotency_key,
                                      args: args, entry_binding: entry_binding)
             return { success: false, found: false, reason: :submission_unavailable } unless data_connected?
 
             key = tasker_models::Task.idempotency_key_for({ tasker: idempotency_key, function_id: function_id, tenant_id: tenant_id })
-            matches = tasker_models::Task.where(function_id: function_id, tenant_id: tenant_id, idempotency_key: key).limit(2).all
+            matches = tasker_submission_rows(function_id: function_id, tenant_id: tenant_id, key: key)
             return { success: false, found: false, reason: :submission_unavailable } if matches.empty?
             return { success: false, found: false, reason: :submission_ambiguous } if matches.length > 1
 

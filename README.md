@@ -10,7 +10,7 @@ gem install lex-tasker
 
 Tasker needs the shared `Legion::Data::Model` lifecycle and connected transport. It never opens a machine-local store. Data owns the database adapter and connection settings. Run Data and extension migrations before starting the actors. The standalone lookup client does not require the host.
 
-The 0.4.17 candidate requires released Data 1.11.26 and Transport 1.4.35. Normal development and CI use published dependencies. Explicit official CI companion directories remain optional; neighboring source trees are not selected automatically.
+The 0.4.18 candidate retains released Data 1.11.26 and Transport 1.4.35 for ordinary/read paths. Bound creation/publication requires corrected Data 1.11.28; PG/SQLite byte-safe claim and terminal updates use Data 1.11.29. CI qualifies immutable [Data95 source](https://github.com/LegionIO/legion-data/pull/95) `08fa879fa02595b3cd628b2c6c814f6666bdaf1a`, including a full isolated PostgreSQL suite. Explicit companion directories are optional; neighboring source trees are not selected automatically.
 
 `LEGION_MODE=lite` selects in-process transport. That transport is not durable and does not replace task persistence.
 
@@ -48,11 +48,15 @@ The in-process helper `TaskManager.next_assignment(task_id:, function_id:, relat
 
 `TaskManager.submission(function_id:, tenant_id:, idempotency_key:, args:, entry_binding:)` reads the original retained Task across all statuses using the original submission key. It validates the original arguments, complete binding and saved target without sending. Matching retained native confirmation evidence returns `published: true`; missing evidence remains `published: nil, publication_status: :unknown`, including for a completed task. Missing or inaccessible original authority returns `submission_unavailable`, never permission to create or retry work.
 
-`Updater.claim_execution(task_id:, function_id:, args:, context: {})` is a native operation immediately before destination execution. On qualified SQLite storage, one conditional queued-to-running write saves fresh `attempt_id` and `execution_token` in `Task.payload[:execution]`. Only that original confirmed winner receives `may_execute: true`. Replay and lost responses never grant execution again. The saved canonical target, final arguments, tenant, lineage, binding, cancellation and deadline must match. Other adapters return `execution_claim_unavailable` for this new guarantee while ordinary work retains its existing behavior.
+`Updater.claim_execution(task_id:, function_id:, args:, context: {})` is a native operation immediately before destination execution. A conditional queued-to-running write saves fresh `attempt_id` and `execution_token` in `Task.payload[:execution]`. Only that original confirmed winner receives `may_execute: true`. Replay and lost responses never grant execution again. The saved canonical target, final arguments, tenant, lineage, binding, cancellation and deadline must match. Data 1.11.29 supplies the PG/SQLite byte-safe Task CAS; the earlier SQLite contract remains supported. Unsupported adapters return `execution_claim_unavailable` while ordinary work retains its existing behavior.
 
 Claimed completion requires that exact attempt and token. Payload updates preserve the binding, publication evidence and execution record. Caller updates cannot manufacture these records or alter claimed canonical input. A native claim records an attempt, not completion or an external effect.
 
-This slice does not add `TaskManager.submit` or activate producers. Bound expansion checks the committed parent and current graph before selecting children; unsupported graph-conditional creation stays held under the original identity. Ordinary unbound relationships continue through their existing native stages. Managed pickup activation and compatibility with every status writer remain separate work.
+`TaskManager.submit(function_id:, args: {}, context: {}, idempotency_key:)` performs a first verified native bound admission. The context carries the original complete `entry_binding` and native metadata; business arguments cannot choose its chain. Corrected Data guarded writes create one retained root and claim its first publication against the complete installed graph. Exact prior admissions return their original identity and evidence without another send, including after current definitions change. Conflicting original arguments/binding return `idempotency_conflict`.
+
+Native RabbitMQ confirmation must match the saved message, correlation, physical exchange and route and commit to the same Task payload before publication is confirmed. Local acceptance, timeouts and missing evidence remain unknown. Correlated rejection and native encryption, payload-size or quota preparation refusals retain definite nonpublication without retrying the root. A verified recorded Scheduler occurrence with an existing canonical bound envelope can adopt its original untouched queued Task once, preserving the ordinary scheduler key. Flat legacy occurrences are not promoted into bound work. Bound children retain the complete original entry binding, installed edge snapshot, registered target commitment and actual index; insertion and first-send claims use Data's native graph/parent predicates. Ordinary unbound relationships retain their existing path.
+
+Identity lasts only with the retained original authoritative Task. Recovery reads `submission` with the original key/arguments/binding; missing, moved or inaccessible authority is unavailable, never an instruction to create another Task, choose a new key or repeat an effect. This library starts no producer or managed pickup flow. Compatible status writers and actual Host pickup/remote custody remain separately qualified; no new remote claim path is supplied.
 
 ## Status updates
 
@@ -102,7 +106,7 @@ Dynamic process policy comes from `Legion::Settings[:extensions][:tasker]`. Prot
 | `transport.fetch_delayed_expiration_ms` | `5000` |
 | `transport.fetch_delayed_ttl_ms` | `1000` |
 
-Transport owns publication policy under `transport.task_publication`. Tasker calls `publish!` without overriding it. Debug logs expose task IDs, selected stages and counts; routine actions use info and rejected or held work uses warn. Arguments, results and execution tokens are not logged.
+Transport owns ordinary publication policy under `transport.task_publication`. Bound first sends explicitly request publisher confirmation, mandatory routing, a return result and no spool. Debug logs expose task IDs, selected stages and counts; routine actions use info and rejected or held work uses warn. Arguments, results and execution tokens are not logged.
 
 ## Standalone client
 

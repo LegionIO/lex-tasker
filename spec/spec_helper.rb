@@ -24,6 +24,55 @@ require 'timeout'
 require 'tmpdir'
 
 module TaskerDatabaseExamples
+  def load_scheduler_models(**)
+    require 'legion/extensions/scheduler'
+    root = Gem.loaded_specs.fetch('lex-scheduler').full_gem_path
+    Legion::Data::Migration.migrate_extension(path: File.join(root, 'lib/legion/extensions/scheduler/data/migrations'),
+                                              namespace: 'Legion::Extensions::Scheduler', name: 'scheduler')
+    require 'legion/extensions/scheduler/data/models/schedule'
+    require 'legion/extensions/scheduler/data/models/schedule_occurrence'
+    models = Legion::Extensions::Scheduler::Data::Model
+    [models::Schedule, models::ScheduleOccurrence].each { |model| Legion::Data::Models.bind_model(model: model) }
+    models
+  end
+
+  def with_tasker_shared_database(directory:, **)
+    base = Legion::Data::Settings.default.merge(
+      adapter: 'sqlite', creds: { database: File.join(directory, 'shared.sqlite') }, connected: false,
+      dev_mode: true, dev_fallback: false, cache: { auto_enable: false, static_cache: false, ttl: 60 }, local: { enabled: false }
+    )
+    if ENV['LEGION_DATA_ADAPTER'] == 'postgres'
+      host = ENV.fetch('LEGION_DATA_HOST')
+      database = ENV.fetch('LEGION_DATA_DATABASE')
+      unless ENV['CI'] == 'true' && %w[127.0.0.1 localhost].include?(host) && database == 'tasker_test'
+        raise 'PostgreSQL specs require the isolated CI tasker_test database'
+      end
+
+      creds = { host: host, port: Integer(ENV.fetch('LEGION_DATA_PORT', '5432')), database: database,
+                user: ENV.fetch('LEGION_DATA_USER'), password: ENV.fetch('LEGION_DATA_PASSWORD') }
+      base = base.merge(adapter: 'postgres', creds: creds, dev_mode: false)
+      schema = "tasker_spec_#{SecureRandom.hex(8)}"
+      Legion::Settings.loader.settings[:data] = base
+      Legion::Data::Connection.setup
+      Legion::Data::Connection.sequel.create_schema(schema)
+      Legion::Data::Connection.shutdown
+      base = base.merge(creds: creds.merge(search_path: [schema, 'public']))
+    end
+    Legion::Settings.loader.settings[:data] = base
+    Legion::Data.setup_global
+    raise 'native shared Data setup did not connect' unless Legion::Settings[:data][:connected]
+
+    yield
+  ensure
+    Legion::Data.shutdown
+    if schema
+      Legion::Settings.loader.settings[:data] = base.merge(creds: creds.merge(search_path: ['public']), connected: false)
+      Legion::Data::Connection.setup
+      Legion::Data::Connection.sequel.drop_schema(schema, cascade: true)
+      Legion::Data::Connection.shutdown
+    end
+  end
+
   def migrate_tasker_fixture(name:, **)
     path = File.expand_path("fixtures/migrations/#{name}", __dir__)
     Legion::Data::Migration.migrate_extension(path: path, namespace: "Legion::Extensions::TaskerSpec::#{name}", name: "tasker_spec_#{name}")
@@ -49,7 +98,10 @@ module TaskerDatabaseExamples
 
   def seed_bound_graph(**attributes)
     chain = Legion::Data::Model::Chain.create(name: 'example.workflow')
-    seed_relationship(chain_id: chain.id, allow_new_chains: false, **attributes).merge(chain: chain)
+    fixture = seed_relationship(chain_id: chain.id, allow_new_chains: false, **attributes)
+    parent = Legion::Data::Model::Task[fixture[:parent][:id]]
+    parent.update(function_args: Legion::JSON.dump({ original: 'input' }))
+    fixture.merge(chain: chain, parent: parent.values)
   end
 
   def bind_task_receiver(exchange:, tenant_id: 'tenant', **)
@@ -76,15 +128,10 @@ RSpec.configure do |config|
     original = Legion::Settings.loader.settings[:data]
     Legion::Data.shutdown
     Dir.mktmpdir('tasker-spec-') do |directory|
-      Legion::Settings.loader.settings[:data] = Legion::Data::Settings.default.merge(
-        adapter: 'sqlite', creds: { database: File.join(directory, 'shared.sqlite') }, connected: false,
-        dev_mode: true, dev_fallback: false, cache: { auto_enable: false, static_cache: false, ttl: 60 }, local: { enabled: false }
-      )
-      Legion::Data.setup_global
-      raise 'native shared Data setup did not connect' unless Legion::Settings[:data][:connected]
-
-      Legion::Settings.with_overlay(transport: { messages: { encrypt: false } }) do
-        example.run
+      with_tasker_shared_database(directory: directory) do
+        Legion::Settings.with_overlay(transport: { messages: { encrypt: false } }) do
+          example.run
+        end
       end
     ensure
       Legion::Data.shutdown

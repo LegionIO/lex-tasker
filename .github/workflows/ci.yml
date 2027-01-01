@@ -9,6 +9,54 @@ on:
 jobs:
   ci:
     uses: LegionIO/.github/.github/workflows/ci.yml@e0fc7364b73f446d4cb9bdc162a66ed34bf0daa7
+    with:
+      companion-gems: '{"legion-data":{"repository":"LegionIO/legion-data","ref":"08fa879fa02595b3cd628b2c6c814f6666bdaf1a"}}'
+
+  ci-postgres:
+    name: RSpec (PostgreSQL)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    services:
+      postgres:
+        image: pgvector/pgvector:0.8.7-pg16
+        env:
+          POSTGRES_USER: tasker_test
+          POSTGRES_PASSWORD: tasker_test
+          POSTGRES_DB: tasker_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: LegionIO/legion-data
+          ref: 08fa879fa02595b3cd628b2c6c814f6666bdaf1a
+          path: .ci-dependencies/legion-data
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.4'
+          bundler-cache: true
+      - name: Run complete native PostgreSQL suite
+        env:
+          LEGION_DATA_ADAPTER: postgres
+          LEGION_DATA_HOST: 127.0.0.1
+          LEGION_DATA_PORT: '5432'
+          LEGION_DATA_USER: tasker_test
+          LEGION_DATA_PASSWORD: tasker_test
+          LEGION_DATA_DATABASE: tasker_test
+        run: |
+          mkdir -p tmp
+          bundle exec rspec --format json --out tmp/rspec_results.json --format progress --out tmp/rspec_progress.txt > tmp/rspec_console.log 2>&1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rspec-postgres
+          path: tmp/rspec_*
 
   excluded-files:
     uses: LegionIO/.github/.github/workflows/excluded-files.yml@main
@@ -27,7 +75,7 @@ jobs:
     uses: LegionIO/.github/.github/workflows/stale.yml@main
 
   release:
-    needs: [ci, excluded-files]
+    needs: [ci, ci-postgres, excluded-files]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     uses: LegionIO/.github/.github/workflows/release.yml@main
     secrets:

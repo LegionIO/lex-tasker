@@ -64,12 +64,11 @@ module Legion
             values = tasker_update_values(task: task, status: status, options: opts)
             return { success: true, changed: false, task_id: task_id } if values.empty?
 
-            selected = task.values.slice(:id, :status, :cancelled_at, :execution_token, :relationship_id)
-            if tasker_managed_payload?(task: task.values)
-              selected.merge!(task.values.slice(:payload, :function_args, :function_id, :tenant_id, :parent_id, :master_id))
-            end
-            selected.merge!(task.values.slice(:function_id, :tenant_id, :attempt_id)) if event || running
-            changed = Legion::Data::Model::Task.where(selected).update(values).positive?
+            selected = tasker_update_selection(task: task.values, verify_identity: event || running)
+            applied = tasker_apply_update(task: task.values, selected: selected, values: values)
+            return { success: false, changed: false, task_id: task_id, reason: :task_update_unavailable } unless applied[:success]
+
+            changed = applied[:changed]
             stored = task.refresh.values
             tasker_report_outcome(event: event, stored: stored, expected: selected.merge(values)) if changed && event
             log.debug { "action=update_task task_id=#{task_id} changed=#{changed}" }

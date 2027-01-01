@@ -2,9 +2,11 @@
 
 require 'legion/extensions/tasker'
 require 'legion/extensions/tasker/helpers/delayed_dispatch'
+require 'legion/extensions/tasker/helpers/bound_dispatch'
 require 'legion/data'
 require 'legion/data/helper'
 require 'legion/transport'
+require 'legion/transport/helper'
 require 'legion/transport/messages/dynamic'
 require 'legion/transport/messages/subtask'
 require 'legion/json/helper'
@@ -32,8 +34,10 @@ module Legion
           end
 
           include Legion::Extensions::Tasker::Helpers::DelayedDispatch
+          include Legion::Extensions::Tasker::Helpers::BoundDispatch
           include Legion::Settings::Helper
           include Legion::Data::Helper
+          include Legion::Transport::Helper
           include Legion::Logging::Helper
           include Legion::Transport::Task::Protocol::Helper
           include Legion::JSON::Helper
@@ -159,13 +163,22 @@ module Legion
             raise Legion::Extensions::Tasker::Helpers::TaskFinder::UnsupportedDispatch.new(task: task, reason: :unsupported_relationship_type)
           end
 
-          def tasker_deliver(task:, dispatch:, **)
+          def tasker_deliver(task:, dispatch:, graph_revision: nil, **)
             tasker_validate_dispatch!(task: task, dispatch: dispatch)
             model = Legion::Data::Model::Task
             pending = task_status(name: :delayed)
             unless task[:status] == pending
               log.debug { "action=deliver_task task_id=#{task[:id]} status=unchanged" }
               return false
+            end
+
+            type = Legion::Transport::Task::Protocol::MESSAGE_TYPES.key(dispatch[:message_type])
+            stage = { dynamic: :queued, subtask: :conditioner_queued, transform: :transformer_queued }.fetch(type)
+            queued = task_status(name: stage)
+            if dispatch.key?(:entry_binding)
+              outcome = tasker_publish_bound(task: task, dispatch: dispatch, pending: pending, queued: queued,
+                                             expected_revision: graph_revision)
+              return outcome[:sent] == true
             end
 
             target = Legion::Data::Model::Function.where(id: task[:function_id], active: true, remote_invocable: true).first
@@ -179,9 +192,6 @@ module Legion
               raise ArgumentError, "task #{task[:id]} has conflicting target registration"
             end
 
-            type = Legion::Transport::Task::Protocol::MESSAGE_TYPES.key(dispatch[:message_type])
-            stage = { dynamic: :queued, subtask: :conditioner_queued, transform: :transformer_queued }.fetch(type)
-            queued = task_status(name: stage)
             selection = task.slice(:parent_id, :relationship_id, :tenant_id).merge(id: task[:id], status: pending, cancelled_at: nil)
             if model.where(selection).update(status: queued).zero?
               log.debug { "action=deliver_task task_id=#{task[:id]} status=claim_lost" }
@@ -215,14 +225,18 @@ module Legion
             %i[unroutable nacked].include?(rejection.result[:status])
           end
 
-          def tasker_publish(type:, options:, **)
+          def tasker_publish(type:, options:, message: nil, publication: {}, **)
+            message ||= tasker_message(type: type, options: options)
+            yield if block_given?
+            message.publish!(**publication)
+          end
+
+          def tasker_message(type:, options:, **)
             if type == :subtask && !tasker_template_present?(template: options[:transformation], engine: options[:engine])
               options = options.except(:transformation)
             end
             klass = type == :dynamic ? Legion::Transport::Messages::Dynamic : Legion::Transport::Messages::SubTask
-            message = klass.new(**options)
-            yield if block_given?
-            message.publish!
+            klass.new(**options)
           end
 
           def next_assignment(task_id:, function_id:, relationship_id: nil, **)
@@ -252,6 +266,119 @@ module Legion
           end
 
           private
+
+          def tasker_scheduler_models(**)
+            return unless Legion::Extensions.const_defined?(:Scheduler, false)
+
+            owner = Legion::Extensions::Scheduler
+            return unless owner.const_defined?(:Data, false) && owner::Data.const_defined?(:Model, false)
+
+            models = owner::Data::Model
+            return unless models.const_defined?(:Schedule, false) && models.const_defined?(:ScheduleOccurrence, false)
+            return unless [models::Schedule, models::ScheduleOccurrence].all? { |model| model.db.equal?(tasker_models::Task.db) }
+
+            models
+          end
+
+          def tasker_schedule_origin_matches?(task:, context:, pending_only: true, **)
+            models = tasker_scheduler_models
+            return false unless models
+            return false unless tasker_schedule_ids?(context: context)
+
+            occurrence = models::ScheduleOccurrence[context[:occurrence_id]]
+            schedule = models::Schedule[context[:schedule_id]]
+            return false unless occurrence && schedule && schedule[:active] && schedule[:function_id] == task[:function_id]
+            return false unless occurrence[:task_id] == task[:id] && occurrence[:schedule_id] == schedule.id
+            return false if pending_only && !tasker_schedule_pending?(occurrence: occurrence)
+            return false unless schedule[:definition_version] == context[:definition_version]
+
+            expected = "schedule:#{schedule.id}:#{context[:definition_version]}:#{occurrence[:scheduled_at].to_time.getutc.iso8601(6)}"
+            options = tasker_stored_payload(task: task).fetch(:options)
+            occurrence[:occurrence_key] == expected && %i[schedule_id occurrence_id definition_version].all? { |field| options[field] == context[field] }
+          end
+
+          def tasker_schedule_pending?(occurrence:, **)
+            occurrence[:delivered_at].nil? && occurrence[:completed_at].nil? &&
+              occurrence[:status] == Legion::Extensions::Scheduler::OCCURRENCE_STATUSES.fetch(:recorded)
+          end
+
+          def tasker_schedule_ids?(context:, **)
+            %i[schedule_id occurrence_id definition_version task_id].all? { |field| context[field].is_a?(Integer) && context[field].positive? }
+          end
+
+          # These optional writes require the corrected Data 1.11.28 protocol.
+          # Published 1.11.26 remains supported for ordinary and read-only work.
+          def tasker_bound_writes_available?(**)
+            Gem::Version.new(Legion::Data::VERSION) >= Gem::Version.new(Legion::Extensions::Tasker::BOUND_DATA_MINIMUM) &&
+              tasker_models::Task.respond_to?(:create_bound) && tasker_models::Task.respond_to?(:update_bound)
+          end
+
+          def tasker_submission_rows(function_id:, tenant_id:, key:, **)
+            match = { idempotency_key: key }
+            match = Sequel.|(match, { bound_submission_key: key }) if tasker_models::Task.columns.include?(:bound_submission_key)
+            tasker_models::Task.where(function_id: function_id, tenant_id: tenant_id).where(match).limit(2).all
+          end
+
+          def tasker_registration(function_id:, tenant_id:, **)
+            function = tasker_models::Function[function_id]
+            runner = function&.runner
+            extension = runner&.extension
+            return unless tasker_target_eligible?(function: function, runner: runner, extension: extension, tenant_id: tenant_id)
+            return unless [function[:name], runner[:namespace], extension[:exchange]].all? { |value| value.is_a?(String) && !value.strip.empty? }
+
+            { function: function, runner: runner, extension: extension }
+          end
+
+          def tasker_target_revision(registration:, **)
+            rows = registration.transform_values { |row| row.is_a?(Hash) ? row : tasker_graph_row(row: row) }
+            tasker_models::Task.idempotency_key_for(rows)
+          end
+
+          def tasker_guard_graph(snapshot:, root_function_id:, tenant_id:, **)
+            root = tasker_registration(function_id: root_function_id, tenant_id: tenant_id)
+            return unless root
+
+            graph = snapshot.fetch(:graph).transform_values { |value| value.is_a?(Array) ? value.dup : value }
+            { functions: :function, runners: :runner, extensions: :extension }.each do |collection, kind|
+              values = tasker_graph_row(row: root.fetch(kind))
+              graph[collection] << values unless graph[collection].any? { |row| row[:id] == values[:id] }
+              graph[collection] = graph[collection].sort_by { |row| row[:id] }
+            end
+            graph.merge(root_function_id: root_function_id)
+          end
+
+          def tasker_graph_registration(graph:, function_id:, tenant_id:, **)
+            function = graph[:functions].find { |row| row[:id] == function_id }
+            runner = graph[:runners].find { |row| function && row[:id] == function[:runner_id] }
+            extension = graph[:extensions].find { |row| runner && row[:id] == runner[:extension_id] }
+            return unless tasker_target_eligible?(function: function, runner: runner, extension: extension, tenant_id: tenant_id)
+            return unless [function[:name], runner[:namespace], extension[:exchange]].all? { |value| value.is_a?(String) && !value.strip.empty? }
+
+            { function: function, runner: runner, extension: extension }
+          end
+
+          def tasker_guard_task(task:, **)
+            task.slice(*tasker_models::Task::BOUND_TASK_FIELDS, :execution_token, :attempt_id)
+          end
+
+          def tasker_matching_available?(**)
+            Gem::Version.new(Legion::Data::VERSION) >= Gem::Version.new(Legion::Extensions::Tasker::MATCHING_DATA_MINIMUM) &&
+              tasker_models::Task.respond_to?(:update_matching)
+          end
+
+          def tasker_task_cas_available?(**)
+            tasker_matching_available? || tasker_models::Task.db.database_type == :sqlite
+          end
+
+          def tasker_compare_task(task:, values:, **)
+            return tasker_models::Task.update_matching(expected_task: tasker_guard_task(task: task), values: values) if tasker_matching_available?
+            return { success: false, changed: false, task_id: task[:id], reason: :unavailable } unless tasker_models::Task.db.database_type == :sqlite
+
+            selected = task.slice(:id, :status, :function_id, :tenant_id, :cancelled_at, :function_args, :payload,
+                                  :parent_id, :master_id, :relationship_id, :execution_token, :attempt_id)
+            changed = tasker_models::Task.where(selected).update(values) == 1
+            { success: changed, changed: changed, task_id: task[:id], reason: changed ? nil : :precondition_failed }
+          end
 
           def tasker_assignment_input!(task_id:, function_id:, relationship_id:, **)
             raise ArgumentError, 'task_id must be a positive Integer' unless task_id.is_a?(Integer) && task_id.positive?
@@ -492,7 +619,7 @@ module Legion
               if evidence[:accepted] == true && evidence[:status] == 'accepted'
                 return identity.merge(success: true, published: true, publication_status: :confirmed)
               end
-              if evidence[:accepted] == false && %w[unroutable nacked].include?(evidence[:status])
+              if evidence[:accepted] == false && %w[unroutable nacked encryption_not_ready payload_too_large tenant_quota_exceeded].include?(evidence[:status])
                 return identity.merge(success: false, published: false, publication_status: :not_published, reason: evidence[:status].to_sym)
               end
             end
