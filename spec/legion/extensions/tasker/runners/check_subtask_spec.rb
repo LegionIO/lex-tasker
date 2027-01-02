@@ -53,6 +53,69 @@ RSpec.describe Legion::Extensions::Tasker::Runners::CheckSubtask do
     expect(@received).to be_empty
   end
 
+  [0, 5].each do |delay|
+    it "continues a committed local-only source to its eligible fleet action with a #{delay}s delay" do
+      fixture = seed_bound_graph(delay: delay)
+      source = fixture[:trigger]
+      source.update(remote_invocable: false)
+      local = Legion::Data::Model::Extension.create(name: 'local', namespace: 'Local', exchange: delay.positive? ? nil : 'local')
+      source.runner.update(extension_id: local.id, namespace: 'Local::Source')
+      chain_id = fixture[:chain].id
+      local_edge = Legion::Data::Model::Relationship.create(chain_id: chain_id, trigger_id: source.id, action_id: source.id, delay: delay)
+      binding = graph_binding(fixture: fixture)
+      manager = Legion::Extensions::Tasker::Runners::TaskManager
+      updater = Legion::Extensions::Tasker::Runners::Updater
+      context = { entry_binding: binding, chain_id: chain_id, tenant_id: 'tenant' }
+      expect(manager.submit(function_id: source.id, context: context, idempotency_key: 'remote'))
+        .to include(success: false, created: false, reason: :graph_revision_unavailable)
+      root = manager.generate_task_id(function_id: source.id, args: { input: 1 }, status: 'task.running', **context)
+      target = { runner_class: 'Local::Source', function: 'produce' }
+      result = { value: 42 }
+      receipt = updater.update_status(task_id: root[:id], status: 'task.completed', function_id: source.id,
+                                      tenant_id: 'tenant', runner_outcome: target, results: result)
+      expect(receipt).to include(success: true, changed: true)
+      check = Legion::Transport::Messages::CheckSubtask.new(**target, task_id: root[:id], tenant_id: 'tenant', chain_id: chain_id,
+                                                                      required_parent_status: 'task.completed', result: result)
+      delivery = Legion::JSON.load(check.encode_message).merge(check.headers.transform_keys(&:to_sym))
+      expanded = runner.check_subtasks(**delivery)
+      expect(expanded).to include(success: true, created: 1, subtasks: 1)
+      expect(Legion::Data::Model::Task.where(relationship_id: local_edge.id)).to be_empty
+      child = Legion::Data::Model::Task[expanded[:task_ids].first]
+      expect(child.values).to include(parent_id: root[:id], master_id: root[:id], relationship_id: fixture[:relationship].id)
+      expect(Legion::JSON.load(child[:payload])).to include(entry_binding: binding)
+      if delay.positive?
+        expect(@received).to be_empty
+        expect(Legion::Extensions::Tasker::Runners::FetchDelayed.fetch(now: child[:created] + delay)).to include(dispatched: 1)
+      end
+      packet = @received.pop(timeout: 1)
+      expect(packet).to include(task_id: child.id, function_id: fixture[:action].id, args: result, chain_id: chain_id)
+      claim = updater.claim_execution(task_id: child.id, function_id: fixture[:action].id, context: packet, args: result)
+      expect(claim).to include(may_execute: true)
+      expect(updater.update_status(task_id: child.id, function_id: fixture[:action].id, tenant_id: 'tenant', status: 'task.completed',
+                                   token: claim[:execution_token], attempt_id: claim[:attempt_id], results: { received: true }))
+        .to include(success: true, changed: true)
+      expect(child.refresh[:status]).to eq('task.completed')
+      expect(runner.check_subtasks(**delivery)).to include(created: 0, task_ids: [child.id])
+      expect(Legion::Data::Model::Task[root[:id]].values).to eq(receipt[:task])
+      expect(@received).to be_empty
+      expect(@staged).to be_empty
+    end
+  end
+
+  it 'holds an inactive or out-of-scope local source even with a matching graph revision' do
+    fixture = seed_bound_graph
+    parent = Legion::Data::Model::Task[fixture[:parent][:id]]
+    input = completion_options(fixture: fixture, chain_id: fixture[:chain].id)
+    [{ active: false }, { active: true, tenant_id: 'other' }].each do |attributes|
+      fixture[:trigger].update(**attributes, remote_invocable: false)
+      parent.update(tenant_id: 'tenant', results: Legion::JSON.dump(input[:results]),
+                    payload: Legion::JSON.dump({ entry_binding: graph_binding(fixture: fixture) }))
+      expect(runner.check_subtasks(**input)).to include(success: false, created: 0, reason: :graph_revision_unavailable)
+    end
+    expect(Legion::Data::Model::Task.where(parent_id: parent.id)).to be_empty
+    expect(@received).to be_empty
+  end
+
   it 'carries opaque occurrence metadata from a completed source through a delayed relationship and receiver claim' do
     fixture = seed_bound_graph(delay: 5)
     chain = fixture[:chain]
@@ -173,6 +236,7 @@ RSpec.describe Legion::Extensions::Tasker::Runners::CheckSubtask do
         stub_const('Legion::Extensions::Synapse', observer)
       end
       fixture = seed_bound_graph
+      fixture[:trigger].update(remote_invocable: false)
       predicate = Legion::JSON.dump({ all: [{ fact: 'results.outcome', operator: 'equal', value: 'accepted' }] })
       mapping = '$.results.dispatch'
       stages = [

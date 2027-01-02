@@ -160,7 +160,7 @@ module Legion
           def tasker_create_bound_child(relationship:, parent:, trigger:, index:, depth:, context:, key:, **)
             binding = tasker_bound_binding(task: parent, context: context)
             snapshot = tasker_check_graph!(task: parent, binding: binding)
-            graph = tasker_guard_graph(snapshot: snapshot, root_function_id: binding[:root_function_id], tenant_id: binding[:tenant_id])
+            graph = tasker_guard_graph(snapshot: snapshot, root_function_id: binding[:root_function_id], tenant_id: binding[:tenant_id], parent: parent)
             tasker_bound_refusal!(task: parent, reason: :graph_revision_unavailable) unless graph
             dispatch = tasker_bound_child_dispatch(relationship: relationship, parent: parent, trigger: trigger,
                                                    index: index, depth: depth, context: context, snapshot: snapshot)

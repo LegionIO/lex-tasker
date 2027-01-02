@@ -113,7 +113,7 @@ module Legion
                    tasker_target_matches?(options: dispatch[:options], registration: registration)
               tasker_bound_refusal!(task: task, reason: :target_mismatch)
             end
-            graph = tasker_guard_graph(snapshot: snapshot, root_function_id: binding[:root_function_id], tenant_id: binding[:tenant_id])
+            graph = tasker_guard_graph(snapshot: snapshot, root_function_id: binding[:root_function_id], tenant_id: binding[:tenant_id], parent: parent)
             tasker_bound_refusal!(task: task, reason: :graph_revision_unavailable) unless graph
 
             payload, message = tasker_bound_message(task: task, dispatch: dispatch)

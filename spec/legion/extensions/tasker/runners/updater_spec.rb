@@ -64,6 +64,13 @@ RSpec.describe Legion::Extensions::Tasker::Runners::Updater do
       expect(Legion::JSON.load(task.refresh[:payload])).to include(saved)
     end
 
+    it 'refuses a remote pickup when the bound root itself is local only' do
+      fixture[:trigger].update(remote_invocable: false)
+      expect(runner.claim_execution(task_id: task.id, function_id: fixture[:trigger].id, args: { value: 1 }, context: context))
+        .to include(success: false, may_execute: false, reason: :target_unavailable)
+      expect(task.refresh[:status]).to eq('task.queued')
+    end
+
     it 'refuses forged target, scope, input and incoming attempt identities before claiming' do
       fields = { task_id: task.id, function_id: fixture[:trigger].id, args: { value: 1 }, context: context }
       [fields.merge(function_id: fixture[:action].id), fields.merge(args: { value: 2 }),

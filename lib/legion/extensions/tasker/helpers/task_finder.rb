@@ -312,7 +312,6 @@ module Legion
             runner = function&.runner
             extension = runner&.extension
             return unless tasker_target_eligible?(function: function, runner: runner, extension: extension, tenant_id: tenant_id)
-            return unless [function[:name], runner[:namespace], extension[:exchange]].all? { |value| value.is_a?(String) && !value.strip.empty? }
 
             { function: function, runner: runner, extension: extension }
           end
@@ -322,7 +321,16 @@ module Legion
             tasker_models::Task.idempotency_key_for(rows)
           end
 
-          def tasker_guard_graph(snapshot:, root_function_id:, tenant_id:, **)
+          def tasker_guard_graph(snapshot:, root_function_id:, tenant_id:, parent: nil, **)
+            if parent
+              # A completed source may be local. Keep its full registration in the guarded write.
+              graph = snapshot.fetch(:graph)
+              source = tasker_graph_endpoint(graph: graph, function_id: root_function_id)
+              return unless tasker_endpoint_active?(tenant_id: tenant_id, **source)
+
+              return graph.merge(root_function_id: root_function_id)
+            end
+
             root = tasker_registration(function_id: root_function_id, tenant_id: tenant_id)
             return unless root
 
@@ -336,12 +344,14 @@ module Legion
           end
 
           def tasker_graph_registration(graph:, function_id:, tenant_id:, **)
+            endpoint = tasker_graph_endpoint(graph: graph, function_id: function_id)
+            endpoint if tasker_target_eligible?(tenant_id: tenant_id, **endpoint)
+          end
+
+          def tasker_graph_endpoint(graph:, function_id:, **)
             function = graph[:functions].find { |row| row[:id] == function_id }
             runner = graph[:runners].find { |row| function && row[:id] == function[:runner_id] }
             extension = graph[:extensions].find { |row| runner && row[:id] == runner[:extension_id] }
-            return unless tasker_target_eligible?(function: function, runner: runner, extension: extension, tenant_id: tenant_id)
-            return unless [function[:name], runner[:namespace], extension[:exchange]].all? { |value| value.is_a?(String) && !value.strip.empty? }
-
             { function: function, runner: runner, extension: extension }
           end
 
@@ -396,8 +406,15 @@ module Legion
           end
 
           def tasker_target_eligible?(function:, runner:, extension:, tenant_id:, **)
+            return false unless tasker_endpoint_active?(function: function, runner: runner, extension: extension, tenant_id: tenant_id)
+
+            function[:remote_invocable] && extension[:exchange].is_a?(String) && !extension[:exchange].strip.empty?
+          end
+
+          def tasker_endpoint_active?(function:, runner:, extension:, tenant_id:, **)
             return false unless function && runner && extension
-            return false unless function[:active] && function[:remote_invocable] && runner[:active] && extension[:active]
+            return false unless function[:active] && runner[:active] && extension[:active]
+            return false unless [function[:name], runner[:namespace]].all? { |value| value.is_a?(String) && !value.strip.empty? }
 
             [function, runner, extension].all? { |row| row[:tenant_id].nil? || row[:tenant_id] == tenant_id }
           end

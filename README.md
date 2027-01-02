@@ -10,13 +10,15 @@ gem install lex-tasker
 
 Tasker needs the shared `Legion::Data::Model` lifecycle and connected transport. It never opens a machine-local store. Data owns the database adapter and connection settings. Run Data and extension migrations before starting the actors. The standalone lookup client does not require the host.
 
-Tasker 0.4.21 requires published `legion-data` 1.11.29 or later and `legion-transport` 1.4.35 or later. Data supplies guarded bound writes and byte-safe Task updates on SQLite and PostgreSQL. CI runs the full suite against published dependencies, including an isolated PostgreSQL suite.
+Tasker 0.4.22 requires published `legion-data` 1.11.29 or later and `legion-transport` 1.4.35 or later. Data supplies guarded bound writes and byte-safe Task updates on SQLite and PostgreSQL. CI runs the full suite against published dependencies, including an isolated PostgreSQL suite.
 
 `LEGION_MODE=lite` selects in-process transport. That transport is not durable and does not replace task persistence.
 
 ## Saved routing
 
 When a registered source function completes with relationship checks enabled, the host publishes `CheckSubtask`. Tasker selects persisted, active relationships with active, remotely invocable destinations. The ordinary relationship type is `chain`. A named chain requires a complete saved entry binding at root admission. A completion message or `allow_new_chains` cannot add a named chain to an existing task. Legacy standalone relationships with no chain ID can still run with `allow_new_chains` and do not inherit a chain from the message. Each relationship and result has a separate child identity.
+
+A local-only function can trigger fleet children after its own completion. The source must have an active registration in scope, the original chain binding, a committed result and a matching `CheckSubtask`. Tasker still requires remote eligibility for every destination, including a root submitted for remote execution. Local entry points that suppress relationship checks cannot start this flow.
 
 Scheduler creates the occurrence Task and publishes its ID to the registered source runner, through Transformer when configured. Tasker creates only the downstream children after source completion. The original Task remains their parent. Native `schedule_id`, `occurrence_id` and `definition_version` travel as opaque metadata. Tasker needs no Scheduler gem or access to its models.
 

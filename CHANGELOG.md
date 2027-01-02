@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.4.22] - 2027-01-01
+
+### Fixed
+- Allow a committed local-only source on a bound chain to trigger eligible fleet children, including delayed work. Remote submission and pickup still require a remotely invocable destination.
+
 ## [0.4.21] - 2027-01-01
 
 ### Fixed
