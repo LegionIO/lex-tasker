@@ -103,7 +103,7 @@ RSpec.describe Legion::Extensions::Tasker::Runners::FetchDelayed do
     result = creator.check_subtasks(**completion_options(fixture: fixture))
     child = Legion::Data::Model::Task[result[:task_ids].first]
     independent = Legion::Data::Model::Task.create(status: 'task.delayed', function_id: child[:function_id],
-                                                   task_delay: 0, payload: child[:payload])
+                                                   task_delay: 0, tenant_id: 'tenant', function_args: child[:function_args])
     Legion::Data::Model::Task[fixture[:parent][:id]].update(cancelled_at: Time.now)
     expect(runner.fetch).to include(cancelled: 1, dispatched: 1)
     expect(Legion::Data::Model::Task[result[:task_ids].first][:status]).to eq('task.cancelled')
@@ -228,17 +228,25 @@ RSpec.describe Legion::Extensions::Tasker::Runners::FetchDelayed do
     expect(@received).to be_empty
   end
 
-  it 'preserves inert saved options without changing the original route or result receipt' do
+  it 'holds unrecognized envelope controls while preserving opaque business input' do
     fixture = seed_relationship(delay: 1, options: '{}')
-    child = Legion::Data::Model::Task[creator.check_subtasks(**completion_options(fixture: fixture))[:task_ids].first]
+    input = completion_options(fixture: fixture, result: { owner_hint: { label: 'retained' } })
+    child = Legion::Data::Model::Task[creator.check_subtasks(**input)[:task_ids].first]
     dispatch = Legion::JSON.load(child[:payload])
-    dispatch[:options][:owner_hint] = { label: 'retained' }
+    [dispatch.merge(review_recovery: true), dispatch.merge(options: dispatch[:options].merge(synapse_signal_id: 42)),
+     dispatch.merge(unknown_control: false)].each do |unsupported|
+      child.update(payload: Legion::JSON.dump(unsupported))
+      original = child.values.dup
+      expect(runner.fetch(now: child[:created] + 2)).to include(dispatched: 0, reason: :unsupported_relationship_type, task_id: child.id)
+      expect(child.refresh.values).to eq(original)
+      expect(@received).to be_empty
+    end
     child.update(payload: Legion::JSON.dump(dispatch))
-    original = child.values.slice(:payload, :function_args)
+    fixture[:relationship].update(active: false)
+    expect(runner.fetch(now: child[:created] + 2)).to include(dispatched: 0, reason: :chain_binding_mismatch)
+    fixture[:relationship].update(active: true)
     expect(runner.fetch(now: child[:created] + 2)).to include(dispatched: 1)
-    expect(@received.pop(timeout: 1)).to include(task_id: child.id, owner_hint: { label: 'retained' }, args: { value: 42 })
-    expect(child.refresh.values).to include(original)
-    expect(fixture[:relationship].refresh[:options]).to eq('{}')
+    expect(@received.pop(timeout: 1)).to include(task_id: child.id, args: input[:result])
   end
 
   %i[function_id runner_class function].each do |field|

@@ -10,6 +10,10 @@ module Legion
   module Extensions
     module Tasker
       PAYLOAD_METADATA = %i[entry_binding execution publication target_revision relationship_snapshot child_index].freeze
+      # Host supplies these on a verified owner admission. Keep local-only
+      # identity fields out of the shared Transport message protocol.
+      LOCAL_OWNER_FIELDS = %i[principal_id principal_type originating_principal_id originating_principal_type
+                              principal_source principal_authenticated operation_owner].freeze
       BOUND_DATA_MINIMUM = '1.11.29'
       MATCHING_DATA_MINIMUM = '1.11.29'
       extend Legion::Extensions::Core if Legion::Extensions.const_defined? :Core, false

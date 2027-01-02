@@ -64,6 +64,13 @@ RSpec.describe Legion::Extensions::Tasker::Runners::Updater do
       expect(Legion::JSON.load(task.refresh[:payload])).to include(saved)
     end
 
+    it 'refuses a remote pickup when the bound root itself is local only' do
+      fixture[:trigger].update(remote_invocable: false)
+      expect(runner.claim_execution(task_id: task.id, function_id: fixture[:trigger].id, args: { value: 1 }, context: context))
+        .to include(success: false, may_execute: false, reason: :target_unavailable)
+      expect(task.refresh[:status]).to eq('task.queued')
+    end
+
     it 'refuses forged target, scope, input and incoming attempt identities before claiming' do
       fields = { task_id: task.id, function_id: fixture[:trigger].id, args: { value: 1 }, context: context }
       [fields.merge(function_id: fixture[:action].id), fields.merge(args: { value: 2 }),
@@ -260,6 +267,16 @@ RSpec.describe Legion::Extensions::Tasker::Runners::Updater do
       expect(runner.update_status(**options)).to include(changed: false, reason: :outcome_mismatch)
       expect(task.refresh[:status]).to eq('task.running')
       expect(Legion::Events).not_to have_received(:emit)
+    end
+
+    it 'keeps a committed ordinary receipt when the event bus fails and rejects conflicting identity' do
+      expect(runner.update_status(**options, function_id: fixture[:action].id)).to include(changed: false, reason: :target_mismatch)
+      expect(runner.update_status(**options, attempt_id: 'other')).to include(changed: false, reason: :outcome_mismatch)
+      allow(Legion::Events).to receive(:emit).and_raise('observer unavailable')
+      expect(runner.update_status(**options, results: { value: 42 })).to include(success: true, changed: true)
+      expect(runner.update_status(**options)).to include(success: true, changed: false)
+      expect(Legion::JSON.load(task.refresh[:results])).to eq(value: 42)
+      expect(Legion::Events).to have_received(:emit).once
     end
 
     it 'rejects stale ownership on a schema with an execution token' do

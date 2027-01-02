@@ -98,6 +98,27 @@ RSpec.describe Legion::Extensions::Tasker::Data::DelayedDispatchMigration do
     expect(backups.count).to eq(0)
   end
 
+  it 'retains a flat named child without treating its chain ID as a graph commitment' do
+    fixture = seed_bound_graph
+    task = legacy_delayed_task(fixture: fixture, chain_id: fixture[:chain].id)
+    receiver = bind_task_receiver(exchange: 'task')
+    original = task.values.dup
+    expect(migrate).to eq(2)
+    expect(runner.fetch(now: task[:created] + 30)).to include(dispatched: 0, reason: :chain_binding_mismatch, task_id: task.id)
+    expect(task.refresh.values).to eq(original)
+    expect(receiver).to be_empty
+  end
+
+  it 'holds old flat recovery and correlation fields without rewriting the snapshot' do
+    fixture = seed_relationship
+    task = legacy_delayed_task(fixture: fixture, payload: completion_options(fixture: fixture, synapse_signal_id: 17),
+                               review_recovery: { attempt: 3 })
+    original = task.values.dup
+    expect(migrate).to eq(2)
+    expect(runner.fetch(now: task[:created] + 30)).to include(dispatched: 0, reason: :unsupported_relationship_type, task_id: task.id)
+    expect(task.refresh.values).to eq(original)
+  end
+
   it 'still rejects a forged historical target when its type is unsupported' do
     fixture = seed_relationship(relationship_type: 'unsupported-example')
     task = legacy_delayed_task(fixture: fixture, relationship_type: 'unsupported-example', function_id: -1)

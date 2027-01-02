@@ -10,8 +10,9 @@ module Legion
         module TaskOutcome
           include Legion::Extensions::Tasker::Helpers::TaskFinder
 
-          def tasker_update_mismatch(task:, token:, options:, running:, **)
-            mismatch = tasker_payload_mismatch(task: task.values, options: options) ||
+          def tasker_update_mismatch(task:, token:, options:, running:, status: nil, **)
+            mismatch = tasker_update_identity_mismatch(task: task.values, options: options, status: status) ||
+                       tasker_payload_mismatch(task: task.values, options: options) ||
                        tasker_claim_update_mismatch(task: task, token: token, options: options)
             return mismatch if mismatch
             return if tasker_saved_claim(task: task.values)
@@ -75,6 +76,8 @@ module Legion
             name = %w[task.completed task.skipped task.cancelled].include?(status) ? status : task_status(name: :failed)
             Legion::Events.emit(name, **event.transform_values(&:dup), status: status)
             log.info "action=task_outcome task_id=#{event[:task_id]} status=#{status}"
+          rescue RuntimeError, IOError, SystemCallError => e
+            handle_exception(e, level: :warn, operation: :report_task_outcome, task_id: event[:task_id])
           end
 
           def tasker_update_values(task:, status:, options:, **)
@@ -95,6 +98,19 @@ module Legion
           end
 
           private
+
+          def tasker_update_identity_mismatch(task:, options:, status:, **)
+            return :target_mismatch if options.key?(:function_id) && options[:function_id] != task[:function_id]
+
+            receipt = options[:runner_outcome]
+            return :outcome_mismatch if receipt.is_a?(Hash) && options.key?(:attempt_id) && options[:attempt_id] != receipt[:attempt_id]
+            return unless status == task_status(name: :completed) && !task[:cancelled_at] && !options[:cancelled_at]
+
+            payload = tasker_stored_payload(task: task)
+            return unless tasker_canonical_payload?(payload: payload) && payload.key?(:entry_binding)
+
+            :execution_claim_unavailable unless payload[:execution]
+          end
 
           def tasker_update_selection(task:, verify_identity:, **)
             selected = task.slice(:id, :status, :cancelled_at, :execution_token, :relationship_id)
@@ -180,7 +196,9 @@ module Legion
             return :input_mismatch unless options[:args] == json_load(json_dump(args)) && json_load(task[:function_args]) == options[:args]
             return :lineage_mismatch unless tasker_claim_lineage_matches?(task: task, options: options, context: context)
 
-            tasker_bound_binding(task: task, context: context)
+            binding = tasker_bound_binding(task: task, context: context)
+            return :chain_binding_mismatch if binding && options[:chain_id] != binding[:chain_id]
+
             nil
           end
 
@@ -198,9 +216,8 @@ module Legion
             registration = { function: function, runner: runner, extension: extension }
             return :target_mismatch if payload[:target_revision] && payload[:target_revision] != tasker_target_revision(registration: registration)
 
-            route = tasker_target_route(target: runner.values.merge(exchange: extension[:exchange]), function: function[:name])
-            return :target_mismatch unless options[:function].to_s == function[:name] && options[:runner_class] == runner[:namespace]
-            return :target_mismatch unless options[:runner_routing_key] == route && options[:routing_key] == route
+            return :target_mismatch unless tasker_target_matches?(options: options, registration: registration)
+            return :target_mismatch unless options[:runner_routing_key] == options[:routing_key]
             return :input_unavailable unless payload[:message_type] == Legion::Transport::Task::Protocol::MESSAGE_TYPES.fetch(:dynamic)
 
             nil

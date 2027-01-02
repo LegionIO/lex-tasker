@@ -6,6 +6,8 @@ gemspec
 
 gem 'bundler', '>= 2'
 gem 'legionio', '>= 1.9.52'
+gem 'lex-conditioner'
+gem 'lex-transformer'
 gem 'pg'
 gem 'rake'
 gem 'rspec'

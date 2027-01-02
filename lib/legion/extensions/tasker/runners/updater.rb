@@ -47,7 +47,7 @@ module Legion
             end
 
             running = status == task_status(name: :running)
-            mismatch = tasker_update_mismatch(task: task, token: token, options: opts, running: running)
+            mismatch = tasker_update_mismatch(task: task, token: token, options: opts, running: running, status: status)
             if mismatch
               log.warn "action=update_task task_id=#{task_id} status=rejected reason=#{mismatch}"
               return { success: false, changed: false, task_id: task_id, reason: mismatch }

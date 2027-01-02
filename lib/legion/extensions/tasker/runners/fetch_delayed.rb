@@ -33,7 +33,7 @@ module Legion
               end
               next if task[:created] + tasker_stored_delay(task: task, payload: payload) > now
 
-              counts[:dispatched] += 1 if tasker_deliver(task: task, dispatch: dispatch)
+              counts[:dispatched] += 1 if tasker_deliver_saved(task: task, dispatch: dispatch)
             rescue Legion::Extensions::Tasker::Helpers::TaskFinder::UnsupportedDispatch => e
               handle_exception(e, level: :warn, operation: :dispatch_delayed, task_id: task[:id])
               unsupported ||= e.result

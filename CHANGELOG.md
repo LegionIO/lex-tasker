@@ -1,5 +1,40 @@
 # Changelog
 
+## [0.4.25] - 2027-01-01
+
+### Fixed
+- Retain Host's verified process or authenticated owner on bound local roots and local children. Compare the saved owner on replay and before child execution. Keep local owner fields out of fleet messages.
+
+## [0.4.24] - 2027-01-01
+
+### Added
+- Admit an owner-bound local root through Host, persist it once against the saved graph revision and schedule the same task on the local pool. Recheck its registration, binding and arguments before execution. Each saved relationship continues to select its own local or fleet delivery.
+
+## [0.4.23] - 2027-01-01
+
+### Added
+- Dispatch bound relationship children on the Host local pool when the installed relationship explicitly selects local execution. Preserve the original graph, child identity and saved destination arguments across delay and replay. Keep fleet delivery on the existing broker path.
+
+## [0.4.22] - 2027-01-01
+
+### Fixed
+- Allow a committed local-only source on a bound chain to trigger eligible fleet children, including delayed work. Remote submission and pickup still require a remotely invocable destination.
+
+## [0.4.21] - 2027-01-01
+
+### Fixed
+- Hold delayed delivery and receiver pickup when a named relationship has only a chain ID and no saved entry binding. Preserve the original task for reconciliation and keep standalone relationships available.
+
+## [0.4.20] - 2027-01-01
+
+### Fixed
+- Require the original root binding for named chains and recheck the full installed graph before delayed publication. Keep standalone relationship checks independent of optional extensions.
+- Validate saved routes, rules, lineage and arguments. Hold unsupported historical dispatch controls under their original identity without sending or rewriting them.
+- Reject conflicting function and attempt identities on status receipts. Keep the committed result when an optional observer fails.
+
+### Compatibility
+- Retain Data 1.11.29 and Transport 1.4.35 as minimums. Owners must reconcile affected definitions, pending publications and destination receipts before switching those workflows. No conversion or replay runs on upgrade.
+
 ## [0.4.19] - 2027-01-01
 
 ### Changed
