@@ -6,6 +6,9 @@ require 'legion/extensions/tasker/runners/fetch_delayed'
 require 'legion/extensions/tasker/runners/task_manager'
 require 'legion/extensions/tasker/runners/updater'
 require 'legion/transport/messages/check_subtask'
+require 'legion/dispatch'
+require 'legion/extensions/conditioner/client'
+require 'legion/extensions/transformer/client'
 
 RSpec.describe Legion::Extensions::Tasker::Runners::CheckSubtask do
   subject(:runner) { described_class }
@@ -15,11 +18,11 @@ RSpec.describe Legion::Extensions::Tasker::Runners::CheckSubtask do
     @staged = bind_task_receiver(exchange: 'task')
   end
 
-  def graph_binding(fixture:)
+  def graph_binding(fixture:, tenant_id: 'tenant')
     chain = fixture[:chain]
     { chain_id: chain.id, chain_name: chain[:name], root_function_id: fixture[:trigger].id,
-      scope_kind: 'application', scope_ref: 'example', tenant_id: 'tenant',
-      graph_revision: Legion::Extensions::Tasker::Runners::TaskManager.graph_revision(chain_id: chain.id, tenant_id: 'tenant').fetch(:graph_revision) }
+      scope_kind: 'application', scope_ref: 'example', tenant_id: tenant_id,
+      graph_revision: Legion::Extensions::Tasker::Runners::TaskManager.graph_revision(chain_id: chain.id, tenant_id: tenant_id).fetch(:graph_revision) }
   end
 
   it 'continues a directly submitted root once from its completed result and saved binding' do
@@ -114,6 +117,202 @@ RSpec.describe Legion::Extensions::Tasker::Runners::CheckSubtask do
     end
     expect(Legion::Data::Model::Task.where(parent_id: parent.id)).to be_empty
     expect(@received).to be_empty
+  end
+
+  context 'with an explicitly local bound destination' do
+    let(:fetcher) { Legion::Extensions::Tasker::Runners::FetchDelayed }
+    let(:fixture) { seed_bound_graph(options: Legion::JSON.dump({ local_operation: true })) }
+    let(:ingress) { class_double('Legion::Ingress', run_admitted_local_root: { success: true }) }
+    let(:jobs) { [] }
+
+    before do
+      fixture[:trigger].update(remote_invocable: false)
+      stub_const('Legion::Ingress', ingress)
+      allow(Legion::Dispatch).to receive(:submit) { |&job|
+        jobs << job
+        true
+      }
+    end
+
+    def local_check(fixture:, output: { next: { value: 42 } }, tenant_id: 'tenant', **)
+      binding = graph_binding(fixture: fixture, tenant_id: tenant_id)
+      parent = Legion::Data::Model::Task[fixture[:parent][:id]]
+      parent.update(tenant_id: tenant_id, results: Legion::JSON.dump(output), payload: Legion::JSON.dump({ entry_binding: binding }))
+      completion_options(fixture: fixture, chain_id: binding[:chain_id], result: output, tenant_id: tenant_id)
+    end
+
+    it 'queues the mapped Hash once on the native local pool without publishing to the fleet' do
+      fixture[:action].update(remote_invocable: false)
+      fixture[:action].runner.extension.update(exchange: nil)
+      fixture[:relationship].update(engine: 'jsonpath', transformation: '$.results.next')
+      input = local_check(fixture: fixture, output: { outcome: 'accepted', next: { value: 2 } }, tenant_id: nil)
+      assignment = Legion::Extensions::Tasker::Runners::TaskManager.next_assignment(task_id: input[:task_id], function_id: fixture[:action].id)
+      expect(assignment).to include(success: true, relationship: include(relationship_id: fixture[:relationship].id))
+      received = Queue.new
+      allow(ingress).to receive(:run_admitted_local_root) { |**opts| received << opts }
+      allow(Legion::Dispatch).to receive(:submit).and_call_original
+      result = runner.check_subtasks(**input)
+      expect(result).to include(success: true, created: 1)
+      child = Legion::Data::Model::Task[result[:task_ids].first]
+      expect(received.pop(timeout: 5)).to eq(task_id: child.id, args: { value: 2 })
+      expect(child.refresh.values).to include(status: 'task.queued', parent_id: input[:task_id], master_id: input[:task_id],
+                                              relationship_id: fixture[:relationship].id, function_id: fixture[:action].id)
+      expect(Legion::JSON.load(child[:function_args])).to eq(value: 2)
+      payload = Legion::JSON.load(child[:payload])
+      expect(payload).to include(message_type: 'local', entry_binding: graph_binding(fixture: fixture, tenant_id: nil))
+      expect(payload[:options]).to include(local_operation: true, args: { value: 2 }, task_id: child.id, tenant_id: nil)
+      expect(payload[:options].keys & %i[exchange routing_key runner_routing_key]).to be_empty
+      expect(runner.check_subtasks(**input)).to include(created: 0, task_ids: [child.id])
+      expect(Legion::Dispatch).to have_received(:submit).once
+      expect(@received).to be_empty
+      expect(@staged).to be_empty
+    ensure
+      Legion::Dispatch.reset!
+    end
+
+    it 'honors a delayed local edge even if the action also accepts fleet work and ignores caller location' do
+      fixture[:relationship].update(delay: 5)
+      input = local_check(fixture: fixture, tenant_id: nil)
+      result = runner.check_subtasks(**input, local_operation: false)
+      child = Legion::Data::Model::Task[result[:task_ids].first]
+      expect(jobs).to be_empty
+      expect(fetcher.fetch(now: child[:created] + 5)).to include(dispatched: 1)
+      expect(fetcher.fetch(now: child[:created] + 6)).to include(dispatched: 0)
+      allow(ingress).to receive(:run_admitted_local_root).and_return({ success: false, status: 'task.blocked' })
+      jobs.fetch(0).call
+      expect(ingress).to have_received(:run_admitted_local_root).with(task_id: child.id, args: input[:result]).once
+      expect(child.refresh.values).to include(status: 'task.queued', tenant_id: nil)
+      expect(runner.check_subtasks(**input)).to include(created: 0, task_ids: [child.id])
+      expect(jobs.size).to eq(1)
+      expect(@received).to be_empty
+    end
+
+    it 'returns a rejected admission to delayed and does not replay an accepted job' do
+      input = local_check(fixture: fixture)
+      allow(Legion::Dispatch).to receive(:submit).and_return(false)
+      rejected = runner.check_subtasks(**input)
+      expect(rejected).to include(success: false, reason: :local_dispatch_rejected)
+      child = Legion::Data::Model::Task[rejected[:task_id]]
+      expect(child[:status]).to eq('task.delayed')
+      allow(Legion::Dispatch).to receive(:submit).and_return(true)
+      expect(runner.check_subtasks(**input)).to include(created: 0, task_ids: [child.id])
+      expect(child.refresh[:status]).to eq('task.queued')
+      expect(fetcher.fetch(now: Time.now + 60)).to include(dispatched: 0)
+      expect(@received).to be_empty
+    end
+
+    it 'stops a cancelled child between local admission and execution' do
+      result = runner.check_subtasks(**local_check(fixture: fixture))
+      child = Legion::Data::Model::Task[result[:task_ids].first]
+      child.update(cancelled_at: Time.now)
+      jobs.fetch(0).call
+      expect(ingress).not_to have_received(:run_admitted_local_root)
+      expect(@received).to be_empty
+    end
+
+    it 'checks both stored argument copies against the parent mapping before a delayed local send' do
+      fixture[:relationship].update(delay: 5, engine: 'jsonpath', transformation: '$.results.next')
+      result = runner.check_subtasks(**local_check(fixture: fixture))
+      child = Legion::Data::Model::Task[result[:task_ids].first]
+      payload = Legion::JSON.load(child[:payload])
+      payload[:options][:args] = { unrelated: true }
+      child.update(payload: Legion::JSON.dump(payload), function_args: Legion::JSON.dump(payload[:options][:args]))
+      expect(fetcher.fetch(now: child[:created] + 5)).to include(success: false, dispatched: 0, reason: :input_mismatch)
+      expect(jobs).to be_empty
+      expect(@received).to be_empty
+    end
+
+    it 'does not retry an indeterminate pool handoff or convert it into a fleet send' do
+      input = local_check(fixture: fixture)
+      allow(Legion::Dispatch).to receive(:submit).and_raise(IOError, 'lost response')
+      expect { runner.check_subtasks(**input) }.to raise_error(IOError)
+      child = Legion::Data::Model::Task.first(parent_id: input[:task_id])
+      expect(child[:status]).to eq('task.queued')
+      expect(runner.check_subtasks(**input)).to include(created: 0, task_ids: [child.id])
+      expect(Legion::Dispatch).to have_received(:submit).once
+      expect(@received).to be_empty
+    end
+
+    it 'requires the installed mapping client and refuses an absent selection' do
+      fixture[:relationship].update(engine: 'jsonpath', transformation: '$.results.next')
+      input = local_check(fixture: fixture, output: { other: 1 })
+      expect(runner.check_subtasks(**input)).to include(success: false, created: 0, reason: :invalid_local_arguments)
+      hide_const('Legion::Extensions::Transformer::Client')
+      expect(runner.check_subtasks(**input)).to include(success: false, created: 0, reason: :transformer_unavailable)
+      expect(jobs).to be_empty
+      expect(@received).to be_empty
+    end
+
+    def strict_condition
+      stub_const('Legion::Extensions::Conditioner::ConfigurationError', Class.new(ArgumentError))
+      klass = Class.new do
+        def validate_configuration!(require_objects:, **); end
+        def decision_trace; end
+      end
+      stub_const('Legion::Extensions::Conditioner::Condition', klass)
+      klass.new.tap { |condition| allow(klass).to receive(:new).and_return(condition) }
+    end
+
+    it 'maps only the selected input after the strict decision passes' do
+      condition = strict_condition
+      allow(condition).to receive(:validate_configuration!).with(require_objects: true)
+      allow(condition).to receive(:decision_trace).and_return({ valid: true })
+      predicate = { all: [{ fact: 'results.success', operator: 'equal', value: true }] }
+      fixture[:relationship].update(conditions: Legion::JSON.dump(predicate), engine: 'jsonpath', transformation: '$.results.next')
+      input = local_check(fixture: fixture, output: { success: true, next: { value: 2 } }, tenant_id: nil)
+      result = runner.check_subtasks(**input)
+      jobs.fetch(0).call
+      expect(ingress).to have_received(:run_admitted_local_root).with(task_id: result[:task_ids].first, args: { value: 2 }).once
+    end
+
+    it 'skips a strict false predicate before mapping' do
+      condition = strict_condition
+      expect(condition).to receive(:validate_configuration!).with(require_objects: true).ordered
+      expect(condition).to receive(:decision_trace).ordered.and_return({ valid: false })
+      predicate = { all: [{ fact: 'results.outcome', operator: 'equal', value: 'accepted' }] }
+      fixture[:relationship].update(conditions: Legion::JSON.dump(predicate), engine: 'jsonpath', transformation: '$.results.next')
+      result = runner.check_subtasks(**local_check(fixture: fixture, output: { outcome: 'refused' }))
+      expect(Legion::Data::Model::Task[result[:task_ids].first][:status]).to eq('task.skipped')
+      expect(jobs).to be_empty
+    end
+
+    it 'holds malformed predicates and unavailable strict validation before mapping' do
+      fixture[:relationship].update(conditions: Legion::JSON.dump({ all: [1] }), engine: 'jsonpath', transformation: '$.results.next')
+      input = local_check(fixture: fixture)
+      hide_const('Legion::Extensions::Conditioner::ConfigurationError')
+      expect(runner.check_subtasks(**input)).to include(success: false, reason: :conditioner_unavailable)
+      condition = strict_condition
+      expect(condition).to receive(:validate_configuration!).with(require_objects: true).and_raise(Legion::Extensions::Conditioner::ConfigurationError)
+      expect(condition).not_to receive(:decision_trace)
+      expect(runner.check_subtasks(**input)).to include(success: false, reason: :invalid_local_condition)
+      expect(jobs).to be_empty
+    end
+
+    it 'holds a local job when its persisted location changes before pickup' do
+      runner.check_subtasks(**local_check(fixture: fixture))
+      fixture[:relationship].update(options: '{}')
+      expect { jobs.fetch(0).call }.to raise_error(Legion::Extensions::Tasker::Helpers::TaskFinder::UnsupportedDispatch)
+      expect(ingress).not_to have_received(:run_admitted_local_root)
+      expect(@received).to be_empty
+    end
+
+    it 'holds malformed placement and never falls back to fleet if local execution is unavailable' do
+      fixture[:relationship].update(options: Legion::JSON.dump({ local_operation: 'true' }))
+      expect(runner.check_subtasks(**local_check(fixture: fixture))).to include(success: false, reason: :invalid_local_operation)
+      fixture[:relationship].update(options: Legion::JSON.dump({ local_operation: true }))
+      hide_const('Legion::Ingress')
+      expect(runner.check_subtasks(**local_check(fixture: fixture))).to include(success: false, reason: :local_dispatch_unavailable)
+      expect(jobs).to be_empty
+      expect(@received).to be_empty
+    end
+
+    it 'does not let a caller select local delivery for a fleet edge' do
+      fixture[:relationship].update(options: '{}')
+      input = local_check(fixture: fixture)
+      expect(runner.check_subtasks(**input, local_operation: true)).to include(created: 1)
+      expect(@received.pop(timeout: 1)).to include(args: input[:result])
+      expect(jobs).to be_empty
+    end
   end
 
   it 'carries opaque occurrence metadata from a completed source through a delayed relationship and receiver claim' do

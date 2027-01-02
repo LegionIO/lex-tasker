@@ -10,27 +10,37 @@ gem install lex-tasker
 
 Tasker needs the shared `Legion::Data::Model` lifecycle and connected transport. It never opens a machine-local store. Data owns the database adapter and connection settings. Run Data and extension migrations before starting the actors. The standalone lookup client does not require the host.
 
-Tasker 0.4.22 requires published `legion-data` 1.11.29 or later and `legion-transport` 1.4.35 or later. Data supplies guarded bound writes and byte-safe Task updates on SQLite and PostgreSQL. CI runs the full suite against published dependencies, including an isolated PostgreSQL suite.
+Tasker 0.4.23 requires published `legion-data` 1.11.29 or later and `legion-transport` 1.4.35 or later. Data supplies guarded bound writes and byte-safe Task updates on SQLite and PostgreSQL. CI runs the full suite against published dependencies, including an isolated PostgreSQL suite.
 
 `LEGION_MODE=lite` selects in-process transport. That transport is not durable and does not replace task persistence.
 
 ## Saved routing
 
-When a registered source function completes with relationship checks enabled, the host publishes `CheckSubtask`. Tasker selects persisted, active relationships with active, remotely invocable destinations. The ordinary relationship type is `chain`. A named chain requires a complete saved entry binding at root admission. A completion message or `allow_new_chains` cannot add a named chain to an existing task. Legacy standalone relationships with no chain ID can still run with `allow_new_chains` and do not inherit a chain from the message. Each relationship and result has a separate child identity.
+When a registered source function completes with relationship checks enabled, the host publishes `CheckSubtask`. Tasker selects persisted, active relationships with eligible destinations. The ordinary relationship type is `chain`. A named chain requires a complete saved entry binding at root admission. A completion message or `allow_new_chains` cannot add a named chain to an existing task. Legacy standalone relationships with no chain ID can still run with `allow_new_chains` and do not inherit a chain from the message. Each relationship and result has a separate child identity.
 
-A local-only function can trigger fleet children after its own completion. The source must have an active registration in scope, the original chain binding, a committed result and a matching `CheckSubtask`. Tasker still requires remote eligibility for every destination, including a root submitted for remote execution. Local entry points that suppress relationship checks cannot start this flow.
+A local-only function can trigger children after its own completion. The source must have an active registration in scope, the original chain binding, a committed result and a matching `CheckSubtask`. Tasker requires remote eligibility for every fleet destination, including a root submitted for remote execution. Local entry points that suppress relationship checks cannot start this flow.
 
 Scheduler creates the occurrence Task and publishes its ID to the registered source runner, through Transformer when configured. Tasker creates only the downstream children after source completion. The original Task remains their parent. Native `schedule_id`, `occurrence_id` and `definition_version` travel as opaque metadata. Tasker needs no Scheduler gem or access to its models.
 
-Tasker preserves the saved conditions, transformation, engine, schema, engine options, target and delay. Conditions run before transformation. A transformation-only child starts at the transformer; a child with neither stage goes directly to its registered runner. The runner's routing key takes precedence over its exchange and queue prefix. Tasker does not classify business results or call another extension to decide whether a relationship may run.
+Tasker preserves the saved conditions, transformation, engine, schema, engine options, target and delay. Conditions run before transformation. A fleet child with only a transformation starts at the transformer. With neither stage it goes directly to its registered queue. The runner's routing key takes precedence over its exchange and queue prefix.
 
-New children persist the result as `Task.function_args`. The dispatch envelope keeps the original invocation in `options.function_args`, the result in `options.results`, and the destination arguments in `options.args`. Tenant, parent, root, relationship, chain and depth metadata travel through the native protocol. A child's deadline is the earliest supplied parent or message deadline. Parent execution ownership is not transferred to the child.
+The dispatch envelope keeps the original invocation in `options.function_args`, the result in `options.results`, and the child arguments in `options.args` and `Task.function_args`. Tenant, parent, root, relationship, chain and depth metadata travel through the native protocol. A child's deadline is the earliest supplied parent or message deadline. Parent execution ownership is not transferred to the child.
 
 Arrays retain result fanout. New canonical payloads retain the actual `child_index`; readers can corroborate its existing parent/relationship/index digest without guessing an index for older rows. Depth and fanout limits are checked before inserting children. Untracked polls remain supported, without a persistent parent-based replay key.
 
+### Local children
+
+Only an installed relationship on a bound chain with `options.local_operation: true` selects local execution. This also works for a registered action that accepts fleet work. Omit the option or set it to `false` for normal fleet routing. Caller flags and failed broker deliveries cannot switch the location.
+
+Local predicates require Conditioner with strict `Condition#validate_configuration!` and `#decision_trace` support. Conditioner 0.3.5 lacks this support. Invalid or unavailable rules hold delivery. A false predicate records `task.skipped`. For a mapping, the Transformer client applies `engine: jsonpath` to the stored input, for example `$.results.next`. The selection must yield a Hash. Without a mapping the parent result must itself be a Hash. Each optional stage is required only when configured.
+
+Tasker stores a `local` envelope with the original binding, relationship snapshot and final arguments. The Tasker worker needs access to the registered local destination and a Host with `Legion::Dispatch.submit` and `Legion::Ingress.run_admitted_local_root(task_id:, args:)`. Confirm that the Host can reopen a queued **relationship child** before enabling local delivery. Older implementations accept only roots. Fleet work continues through the existing optional stages and broker.
+
+Tasker rechecks the queued child before handing its ID and arguments to Host. A definite pool rejection allows another attempt on the same child. An uncertain handoff stays queued for owner reconciliation. Pool acceptance alone never completes the task.
+
 ## Publication and retained history
 
-Children first enter `task.delayed` with their original saved `{ message_type:, options: }` envelope. A zero delay permits immediate publication. A conditional status update claims an existing pending row before `publish!`; concurrent publishers of that row cannot both claim it.
+Pending children first enter `task.delayed` with their original saved `{ message_type:, options: }` envelope. A zero delay permits immediate delivery. A conditional status update claims an existing pending row before local submission or broker publication.
 
 Tracked redeliveries reuse an existing child, including terminal children. A task key is not a universal exactly-once guarantee for concurrent first creation. Applications performing external effects must remain idempotent.
 
@@ -56,7 +66,7 @@ The in-process helper `TaskManager.next_assignment(task_id:, function_id:, relat
 
 `Updater.claim_execution(task_id:, function_id:, args:, context: {})` is a native operation immediately before destination execution. A conditional queued-to-running write saves fresh `attempt_id` and `execution_token` in `Task.payload[:execution]`. Only that original confirmed winner receives `may_execute: true`. Replay and lost responses never grant execution again. The saved canonical target, final arguments, tenant, lineage, binding, cancellation and deadline must match. Unsupported adapters return `execution_claim_unavailable` while ordinary work retains its existing behavior.
 
-Bound canonical tasks require a receiver claim before completion. Claimed completion requires that exact attempt and token. Payload updates preserve the binding, publication evidence and execution record. Caller updates cannot manufacture these records or alter claimed canonical input. A native claim records an attempt, not completion or an external effect.
+Bound fleet tasks require a receiver claim before completion. Claimed completion requires that exact attempt and token. Payload updates preserve the binding, publication evidence and execution record. Caller updates cannot manufacture these records or alter claimed canonical input. Host owns execution and status for local children through its admitted local entry point.
 
 `TaskManager.submit(function_id:, args: {}, context: {}, idempotency_key:)` performs a first verified native bound admission. The context carries the original complete `entry_binding` and native metadata; business arguments cannot choose its chain. Corrected Data guarded writes create one retained root and claim its first publication against the complete installed graph. Exact prior admissions return their original identity and evidence without another send, including after current definitions change. Conflicting original arguments/binding return `idempotency_conflict`.
 

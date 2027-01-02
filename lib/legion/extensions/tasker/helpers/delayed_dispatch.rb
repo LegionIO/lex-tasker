@@ -119,10 +119,18 @@ module Legion
           def tasker_canonical_dispatch(task:, payload:, **)
             options = payload[:options]
             tasker_supported_fields!(task: task, fields: payload, allowed: DISPATCH_FIELDS)
-            tasker_supported_fields!(task: task, fields: options, allowed: MESSAGE_FIELDS)
+            local = payload[:message_type] == 'local'
+            tasker_supported_fields!(task: task, fields: options, allowed: local ? MESSAGE_FIELDS + [:local_operation] : MESSAGE_FIELDS)
             tasker_historical_type!(task: task, snapshot: payload)
-            tasker_validate_envelope!(task: task, options: options)
-            tasker_bound_binding(task: task, context: options, payload: payload)
+            tasker_validate_envelope!(task: task, options: options, local: local)
+            binding = tasker_bound_binding(task: task, context: options, payload: payload)
+            if local
+              unless binding && task[:parent_id] && task[:relationship_id] && options[:local_operation] == true &&
+                     payload[:relationship_snapshot].is_a?(Hash) && !options.keys.intersect?(%i[routing_key exchange runner_routing_key])
+                tasker_bound_refusal!(task: task, reason: :chain_binding_mismatch)
+              end
+              return payload.merge(options: options.merge(task_id: task[:id]))
+            end
             stage = tasker_stage(envelope: options.merge(runner_routing_key: options.fetch(:runner_routing_key, options[:routing_key])))
             unless payload[:message_type] == stage[:message_type] && options[:routing_key] == stage[:routing_key]
               raise ArgumentError, "task #{task[:id]} has conflicting target stage"
@@ -172,10 +180,11 @@ module Legion
             raise ArgumentError, "task #{task[:id]} has conflicting target identity" if conflict
           end
 
-          def tasker_validate_envelope!(task:, options:, **)
+          def tasker_validate_envelope!(task:, options:, local: false, **)
             tasker_validate_lineage!(task: task, options: options)
+            required = local ? %i[function runner_class] : %i[function runner_class routing_key]
             unless options[:function_id] == task[:function_id] && options[:args].is_a?(Hash) &&
-                   %i[function runner_class routing_key].all? { |key| options[key].is_a?(String) && !options[key].strip.empty? }
+                   required.all? { |key| options[key].is_a?(String) && !options[key].strip.empty? }
               raise ArgumentError, "task #{task[:id]} has incomplete or conflicting target"
             end
 

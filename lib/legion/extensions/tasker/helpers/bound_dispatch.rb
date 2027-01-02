@@ -93,6 +93,8 @@ module Legion
                                                      expected_parent: parent && tasker_guard_task(task: parent))
             return { success: false, sent: false, reason: :admission_precondition_failed } unless ready[:success]
 
+            return tasker_submit_local(task: claimed.merge(status: queued)) if payload[:message_type] == 'local'
+
             tasker_send_bound(task_id: task[:id], message: prepared[:message], dispatch: payload, pending: pending, queued: queued)
           end
 
@@ -108,14 +110,18 @@ module Legion
             snapshot = tasker_check_graph!(task: task, binding: binding)
             tasker_bound_refusal!(task: task, reason: :graph_revision_mismatch) if expected_revision && expected_revision != binding[:graph_revision]
             parent = tasker_bound_delivery_parent(task: task, dispatch: dispatch, binding: binding, snapshot: snapshot)
+            graph = tasker_guard_graph(snapshot: snapshot, root_function_id: binding[:root_function_id], tenant_id: binding[:tenant_id], parent: parent)
+            tasker_bound_refusal!(task: task, reason: :graph_revision_unavailable) unless graph
+            if dispatch[:message_type] == 'local'
+              tasker_validate_local!(task: task, dispatch: dispatch, graph: graph, parent: parent)
+              return { success: true, payload: dispatch, graph: graph, parent: parent }
+            end
+
             registration = tasker_registration(function_id: task[:function_id], tenant_id: task[:tenant_id])
             unless registration && dispatch[:target_revision] == tasker_target_revision(registration: registration) &&
                    tasker_target_matches?(options: dispatch[:options], registration: registration)
               tasker_bound_refusal!(task: task, reason: :target_mismatch)
             end
-            graph = tasker_guard_graph(snapshot: snapshot, root_function_id: binding[:root_function_id], tenant_id: binding[:tenant_id], parent: parent)
-            tasker_bound_refusal!(task: task, reason: :graph_revision_unavailable) unless graph
-
             payload, message = tasker_bound_message(task: task, dispatch: dispatch)
             { success: true, payload: payload, message: message, graph: graph, parent: parent }
           end

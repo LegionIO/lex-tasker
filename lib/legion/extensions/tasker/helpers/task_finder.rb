@@ -3,6 +3,7 @@
 require 'legion/extensions/tasker'
 require 'legion/extensions/tasker/helpers/delayed_dispatch'
 require 'legion/extensions/tasker/helpers/bound_dispatch'
+require 'legion/extensions/tasker/helpers/local_dispatch'
 require 'legion/data'
 require 'legion/data/helper'
 require 'legion/transport'
@@ -35,6 +36,7 @@ module Legion
 
           include Legion::Extensions::Tasker::Helpers::DelayedDispatch
           include Legion::Extensions::Tasker::Helpers::BoundDispatch
+          include Legion::Extensions::Tasker::Helpers::LocalDispatch
           include Legion::Settings::Helper
           include Legion::Data::Helper
           include Legion::Transport::Helper
@@ -50,11 +52,16 @@ module Legion
 
           alias tasker_find_trigger find_trigger
 
-          def find_subtasks(trigger_id:, chain_id: nil, **)
-            return [] if chain_id && !tasker_graph_chain(chain_id: chain_id)
+          def find_subtasks(trigger_id:, chain_id: nil, tenant_id: nil, **)
+            if chain_id
+              snapshot = tasker_graph_snapshot(chain_id: chain_id, tenant_id: tenant_id)
+              return [] unless snapshot[:success]
+
+              return tasker_graph_targets(graph: snapshot[:graph], trigger_id: trigger_id, tenant_id: tenant_id)
+            end
 
             relationships = tasker_models::Relationship.task_targets(trigger_id: trigger_id)
-            relationships = relationships.select { |row| row[:status] == 'active' && (!chain_id || row[:chain_id] == chain_id) }
+            relationships = relationships.select { |row| row[:status] == 'active' && !tasker_local_edge?(edge: row) }
             log.debug { "action=find_subtasks trigger_id=#{trigger_id} count=#{relationships.length}" }
             relationships.map do |values|
               values.merge(runner_routing_key: tasker_target_route(target: values, function: values[:function]))
@@ -160,6 +167,7 @@ module Legion
             relationship = Legion::Data::Model::Relationship[task[:relationship_id]]
             if relationship && relationship[:relationship_type] == 'chain'
               valid = relationship[:active] && relationship[:status] == 'active' && relationship[:action_id] == task[:function_id]
+              valid &&= tasker_location_matches?(task: task, edge: relationship.values, dispatch: dispatch)
               if relationship[:chain_id]
                 chain_id = relationship[:chain_id]
                 valid &&= dispatch.dig(:entry_binding, :chain_id) == chain_id && dispatch[:options][:chain_id] == chain_id &&
@@ -251,7 +259,11 @@ module Legion
             model = Legion::Data::Model::Task
             pending = task_status(name: :delayed)
             type = Legion::Transport::Task::Protocol::MESSAGE_TYPES.key(dispatch[:message_type])
-            stage = { dynamic: :queued, subtask: :conditioner_queued, transform: :transformer_queued }.fetch(type)
+            stage = if dispatch[:message_type] == 'local'
+                      :queued
+                    else
+                      { dynamic: :queued, subtask: :conditioner_queued, transform: :transformer_queued }.fetch(type)
+                    end
             queued = task_status(name: stage)
             if dispatch.key?(:entry_binding)
               outcome = tasker_publish_bound(task: task, dispatch: dispatch, pending: pending, queued: queued,
@@ -278,6 +290,13 @@ module Legion
             end
 
             tasker_publish_claim(task: task, dispatch: dispatch, type: type, queued: queued, pending: pending)
+          end
+
+          def tasker_parent_arguments(parent:, **)
+            return json_load(parent[:function_args]) if parent[:function_args].is_a?(String)
+
+            payload = tasker_stored_payload(task: parent)
+            payload[:options][:args] if tasker_canonical_payload?(payload: payload)
           end
 
           def tasker_rule_options(edge:, parent:, **)
@@ -343,8 +362,14 @@ module Legion
             graph.merge(root_function_id: root_function_id)
           end
 
-          def tasker_graph_registration(graph:, function_id:, tenant_id:, **)
+          def tasker_graph_registration(graph:, function_id:, tenant_id:, edge: nil, **)
             endpoint = tasker_graph_endpoint(graph: graph, function_id: function_id)
+            if edge && tasker_local_edge?(edge: edge)
+              return endpoint if tasker_endpoint_active?(tenant_id: tenant_id, **endpoint)
+
+              return
+            end
+
             endpoint if tasker_target_eligible?(tenant_id: tenant_id, **endpoint)
           end
 
@@ -393,16 +418,25 @@ module Legion
             end
           end
 
+          def tasker_graph_targets(graph:, trigger_id:, tenant_id:, **)
+            graph[:relationships].filter_map do |edge|
+              next unless edge[:active] && edge[:status] == 'active' && edge[:trigger_id] == trigger_id
+
+              tasker_assignment_target(edge: edge, graph: graph, tenant_id: tenant_id)
+            end
+          end
+
           def tasker_assignment_target(edge:, graph:, tenant_id:, **)
-            function = graph[:functions].find { |row| row[:id] == edge[:action_id] }
-            runner = graph[:runners].find { |row| function && row[:id] == function[:runner_id] }
-            extension = graph[:extensions].find { |row| runner && row[:id] == runner[:extension_id] }
-            return unless tasker_target_eligible?(function: function, runner: runner, extension: extension, tenant_id: tenant_id)
+            endpoint = tasker_graph_registration(graph: graph, function_id: edge[:action_id], tenant_id: tenant_id, edge: edge)
+            return unless endpoint
+
+            function, runner, extension = endpoint.values_at(:function, :runner, :extension)
+            target = edge.merge(relationship_id: edge[:id], function_id: function[:id], function: function[:name], runner_class: runner[:namespace],
+                                runner_id: runner[:id], namespace: runner[:namespace])
+            return target if tasker_local_edge?(edge: edge)
 
             route = tasker_target_route(target: runner.merge(exchange: extension[:exchange]), function: function[:name])
-            edge.merge(relationship_id: edge[:id], function_id: function[:id], function: function[:name], runner_class: runner[:namespace],
-                       runner_id: runner[:id], runner_routing_key: route, exchange: extension[:exchange], queue: runner[:queue],
-                       routing_key: runner[:routing_key])
+            target.merge(runner_routing_key: route, exchange: extension[:exchange], queue: runner[:queue], routing_key: runner[:routing_key])
           end
 
           def tasker_target_eligible?(function:, runner:, extension:, tenant_id:, **)

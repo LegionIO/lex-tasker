@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.4.23] - 2027-01-01
+
+### Added
+- Dispatch bound relationship children on the Host local pool when the installed relationship explicitly selects local execution. Preserve the original graph, child identity and saved destination arguments across delay and replay. Keep fleet delivery on the existing broker path.
+
 ## [0.4.22] - 2027-01-01
 
 ### Fixed

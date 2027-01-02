@@ -67,8 +67,8 @@ module Legion
           def tasker_relationships(trigger:, context:, parent: nil, **)
             binding = tasker_bound_binding(task: parent, context: context) if parent
             if binding
-              tasker_check_graph!(task: parent, binding: binding)
-              relationships = find_subtasks(trigger_id: trigger[:function_id], chain_id: binding[:chain_id])
+              snapshot = tasker_check_graph!(task: parent, binding: binding)
+              relationships = tasker_graph_targets(graph: snapshot[:graph], trigger_id: trigger[:function_id], tenant_id: binding[:tenant_id])
               return [] if relationships.empty?
 
               unless tasker_bound_writes_available?
@@ -179,24 +179,36 @@ module Legion
             binding = tasker_bound_binding(task: parent, context: context)
             edge = snapshot[:graph][:relationships].find { |row| row[:id] == relationship[:relationship_id] }
             tasker_bound_refusal!(task: parent, reason: :graph_revision_mismatch) unless edge && relationship.slice(*edge.keys) == edge
-            registration = tasker_graph_registration(graph: snapshot[:graph], function_id: edge[:action_id], tenant_id: binding[:tenant_id])
+            registration = tasker_graph_registration(graph: snapshot[:graph], function_id: edge[:action_id], tenant_id: binding[:tenant_id], edge: edge)
             tasker_bound_refusal!(task: parent, reason: :target_unavailable) unless registration
             results = parent[:results].is_a?(String) ? json_load(parent[:results]) : parent[:results]
             result = results.is_a?(Array) ? results.fetch(index) : results
             envelope = tasker_child_envelope(relationship: relationship, parent: parent, trigger: trigger, result: result, depth: depth,
                                              context: tasker_bound_child_context(parent: parent, context: context))
-            stage = tasker_stage(envelope: envelope)
             dispatch = { relationship_type: 'chain', child_index: index, entry_binding: binding, relationship_snapshot: edge,
-                         target_revision: tasker_target_revision(registration: registration), message_type: stage[:message_type],
-                         options: envelope.merge(routing_key: stage[:routing_key]) }
-            tasker_capture_dispatch_exchange(dispatch: dispatch)
+                         target_revision: tasker_target_revision(registration: registration) }
+            if tasker_local_edge?(edge: edge)
+              return dispatch.merge(message_type: 'local',
+                                    options:      envelope.except(:runner_routing_key).merge(local_operation: true,
+                                                                                             tenant_id:       parent[:tenant_id]))
+            end
+
+            stage = tasker_stage(envelope: envelope)
+            tasker_capture_dispatch_exchange(dispatch: dispatch.merge(message_type: stage[:message_type],
+                                                                      options:      envelope.merge(routing_key: stage[:routing_key])))
           end
 
           def tasker_bound_child_values(dispatch:, parent:, depth:, key:, **)
             edge = dispatch[:relationship_snapshot]
             options = dispatch[:options]
+            status = task_status(name: :delayed)
+            if dispatch[:message_type] == 'local'
+              args = tasker_local_arguments(options: options, task: parent)
+              status = task_status(name: :skipped) unless args
+              options[:args] = args if args
+            end
             { relationship_id: edge[:id], function_id: edge[:action_id], parent_id: parent[:id], master_id: options[:master_id],
-              depth: depth, tenant_id: parent[:tenant_id], status: task_status(name: :delayed),
+              depth: depth, tenant_id: parent[:tenant_id], status: status,
               task_delay: tasker_delay_seconds(delay: edge[:delay]).ceil, payload: json_dump(dispatch),
               function_args: json_dump(options[:args]), idempotency_key: tasker_models::Task.idempotency_key_for(key) }
           end
@@ -204,7 +216,7 @@ module Legion
           def tasker_bound_child_context(parent:, context:, **)
             payload = tasker_stored_payload(task: parent)
             saved = tasker_canonical_payload?(payload: payload) ? payload[:options] : {}
-            args = parent[:function_args].is_a?(String) ? json_load(parent[:function_args]) : saved[:args]
+            args = tasker_parent_arguments(parent: parent)
             tasker_bound_refusal!(task: parent, reason: :parent_mismatch) unless args.is_a?(Hash)
             deadlines = [saved[:deadline_at], context[:deadline_at], parent[:deadline_at]].compact
             deadlines = deadlines.map { |value| value.is_a?(String) ? Time.parse(value) : value }
