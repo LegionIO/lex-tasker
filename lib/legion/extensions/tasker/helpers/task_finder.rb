@@ -340,12 +340,20 @@ module Legion
             tasker_models::Task.idempotency_key_for(rows)
           end
 
-          def tasker_guard_graph(snapshot:, root_function_id:, tenant_id:, parent: nil, **)
-            if parent
-              # A completed source may be local. Keep its full registration in the guarded write.
+          def tasker_active_trigger?(graph:, function_id:, **)
+            graph[:relationships].any? do |edge|
+              edge[:trigger_id] == function_id && edge[:active] && edge[:status] == 'active' && edge[:relationship_type] == 'chain'
+            end
+          end
+
+          def tasker_guard_graph(snapshot:, root_function_id:, tenant_id:, parent: nil, local_root: false, **)
+            if parent || local_root
+              # A local source must already belong to the graph guarded by Data.
               graph = snapshot.fetch(:graph)
               source = tasker_graph_endpoint(graph: graph, function_id: root_function_id)
               return unless tasker_endpoint_active?(tenant_id: tenant_id, **source)
+
+              return if local_root && !tasker_active_trigger?(graph: graph, function_id: root_function_id)
 
               return graph.merge(root_function_id: root_function_id)
             end
@@ -362,9 +370,9 @@ module Legion
             graph.merge(root_function_id: root_function_id)
           end
 
-          def tasker_graph_registration(graph:, function_id:, tenant_id:, edge: nil, **)
+          def tasker_graph_registration(graph:, function_id:, tenant_id:, edge: nil, local_root: false, **)
             endpoint = tasker_graph_endpoint(graph: graph, function_id: function_id)
-            if edge && tasker_local_edge?(edge: edge)
+            if local_root || (edge && tasker_local_edge?(edge: edge))
               return endpoint if tasker_endpoint_active?(tenant_id: tenant_id, **endpoint)
 
               return
@@ -611,15 +619,19 @@ module Legion
             raise ArgumentError, 'entry_binding must be a Hash' unless entry_binding.is_a?(Hash)
           end
 
-          def tasker_submission_matches?(task:, args:, entry_binding:, **)
+          def tasker_submission_matches?(task:, args:, entry_binding:, local: nil, **)
             payload = tasker_stored_payload(task: task)
             return false unless tasker_canonical_payload?(payload: payload)
-            return false unless payload[:message_type] == Legion::Transport::Task::Protocol::MESSAGE_TYPES.fetch(:dynamic)
+
+            saved_local = payload[:message_type] == 'local'
+            return false unless local.nil? || saved_local == local
+            return false unless saved_local || payload[:message_type] == Legion::Transport::Task::Protocol::MESSAGE_TYPES.fetch(:dynamic)
             return false unless task[:parent_id].nil? && task[:relationship_id].nil?
             return false unless tasker_graph_value_valid?(value: entry_binding)
             return false unless payload[:entry_binding] == json_load(json_dump(entry_binding))
             return false unless tasker_bound_binding(task: task)
             return false unless json_load(task[:function_args]) == json_load(json_dump(args))
+            return tasker_local_root_matches?(task: task, dispatch: payload) if saved_local
 
             tasker_submission_target_matches?(task: task, options: payload[:options], args: args,
                                               entry_binding: json_load(json_dump(entry_binding)))
@@ -644,6 +656,14 @@ module Legion
             options = payload.fetch(:options)
             evidence = payload[:publication]
             identity = { task_id: task[:id], task: task, status: task[:status], created: false }
+            if payload[:message_type] == 'local'
+              local = identity.merge(published: false, publication_status: :not_published)
+              return local.merge(success: false, reason: :local_dispatch_rejected) if task[:status] == task_status(name: :blocked)
+
+              # Only the original submitter observed pool acceptance. A retained
+              # task proves admission without asserting that the block ran.
+              return local.merge(success: true)
+            end
             if evidence.is_a?(Hash) && tasker_publication_identity_matches?(evidence: evidence, options: options)
               if evidence[:accepted] == true && evidence[:status] == 'accepted'
                 return identity.merge(success: true, published: true, publication_status: :confirmed)

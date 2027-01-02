@@ -28,6 +28,14 @@ The dispatch envelope keeps the original invocation in `options.function_args`, 
 
 Arrays retain result fanout. New canonical payloads retain the actual `child_index`; readers can corroborate its existing parent/relationship/index digest without guessing an index for older rows. Depth and fanout limits are checked before inserting children. Untracked polls remain supported, without a persistent parent-based replay key.
 
+### Bound local roots
+
+The workload owner records its original invocation and calls Host `Ingress.submit_admitted_local_root`. Host resolves the declared origin against the active workflow. Its in-process call to `TaskManager.submit_local_root(function_id:, args:, context:, idempotency_key:)` stays outside the generated runner catalog. Tasker uses Host's `with_admission` to reopen the invocation reference and digest and compare the complete admission. The caller cannot select a chain, tenant or owner through business arguments.
+
+Tasker requires an active source and an enabled outgoing chain relationship. It inserts a single bound root under the complete graph revision, retains the owner, tenant, binding and arguments, and schedules that ID on the Host local pool. A local-only or fleet-capable source can use this path. Dispatch rechecks the stored task and graph before Host opens the task. An accepted local submission reports `scheduled: true` and `published: false`. Check the task itself for the actual outcome. Duplicate submissions retain the original identity and never schedule another execution. An uncertain handoff requires reconciliation. A rejected root stays blocked and cannot enter the delayed child queue.
+
+The source must commit the result used by `CheckSubtask`. Each saved relationship then determines its own delivery location. Ordinary standalone local operations continue to use their existing Host path.
+
 ### Local children
 
 Only an installed relationship on a bound chain with `options.local_operation: true` selects local execution. This also works for a registered action that accepts fleet work. Omit the option or set it to `false` for normal fleet routing. Caller flags and failed broker deliveries cannot switch the location.

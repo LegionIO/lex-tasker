@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.4.24] - 2027-01-01
+
+### Added
+- Admit an owner-bound local root through Host, persist it once against the saved graph revision and schedule the same task on the local pool. Recheck its registration, binding and arguments before execution. Each saved relationship continues to select its own local or fleet delivery.
+
 ## [0.4.23] - 2027-01-01
 
 ### Added

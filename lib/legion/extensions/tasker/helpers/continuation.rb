@@ -221,6 +221,10 @@ module Legion
             deadlines = [saved[:deadline_at], context[:deadline_at], parent[:deadline_at]].compact
             deadlines = deadlines.map { |value| value.is_a?(String) ? Time.parse(value) : value }
             inherited = saved.slice(:source, :correlation_id, :schedule_id, :occurrence_id, :definition_version)
+            if payload[:message_type] == 'local'
+              owners = %i[principal_id principal_type originating_principal_id originating_principal_type]
+              context = context.except(*owners).merge(saved.slice(*owners))
+            end
             result = context.except(:engine, :engine_options, :schema).merge(inherited).merge(original_args: args, args: args)
             result[:deadline_at] = deadlines.min unless deadlines.empty?
             result

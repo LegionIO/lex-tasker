@@ -110,7 +110,8 @@ module Legion
             snapshot = tasker_check_graph!(task: task, binding: binding)
             tasker_bound_refusal!(task: task, reason: :graph_revision_mismatch) if expected_revision && expected_revision != binding[:graph_revision]
             parent = tasker_bound_delivery_parent(task: task, dispatch: dispatch, binding: binding, snapshot: snapshot)
-            graph = tasker_guard_graph(snapshot: snapshot, root_function_id: binding[:root_function_id], tenant_id: binding[:tenant_id], parent: parent)
+            graph = tasker_guard_graph(snapshot: snapshot, root_function_id: binding[:root_function_id], tenant_id: binding[:tenant_id],
+                                       parent: parent, local_root: parent.nil? && dispatch[:message_type] == 'local')
             tasker_bound_refusal!(task: task, reason: :graph_revision_unavailable) unless graph
             if dispatch[:message_type] == 'local'
               tasker_validate_local!(task: task, dispatch: dispatch, graph: graph, parent: parent)

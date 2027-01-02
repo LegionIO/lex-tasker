@@ -67,19 +67,41 @@ module Legion
             tasker_bound_refusal!(task: task, reason: :invalid_local_condition)
           end
 
+          def tasker_local_dispatch_available?(**)
+            defined?(Legion::Dispatch) && Legion::Dispatch.respond_to?(:submit) &&
+              defined?(Legion::Ingress) && Legion::Ingress.respond_to?(:run_admitted_local_root)
+          end
+
           def tasker_validate_local!(task:, dispatch:, graph:, parent:, **)
-            unless defined?(Legion::Dispatch) && defined?(Legion::Ingress) && Legion::Ingress.respond_to?(:run_admitted_local_root)
-              tasker_bound_refusal!(task: task, reason: :local_dispatch_unavailable)
-            end
+            tasker_bound_refusal!(task: task, reason: :local_dispatch_unavailable) unless tasker_local_dispatch_available?
             endpoint = tasker_graph_registration(graph: graph, function_id: task[:function_id], tenant_id: task[:tenant_id],
-                                                 edge: dispatch[:relationship_snapshot])
+                                                 edge: dispatch[:relationship_snapshot], local_root: parent.nil?)
             options = dispatch[:options]
             unless endpoint && tasker_target_revision(registration: endpoint) == dispatch[:target_revision] &&
                    options[:runner_id] == endpoint[:runner][:id] && options[:runner_class] == endpoint[:runner][:namespace] &&
                    options[:function] == endpoint[:function][:name] && options[:function_id] == task[:function_id]
               tasker_bound_refusal!(task: task, reason: :target_mismatch)
             end
-            tasker_validate_local_input!(task: task, dispatch: dispatch, parent: parent)
+            return tasker_validate_local_input!(task: task, dispatch: dispatch, parent: parent) if parent
+
+            return if task[:status] == task_status(name: :queued) && tasker_local_root_matches?(task: task, dispatch: dispatch)
+
+            tasker_bound_refusal!(task: task, reason: :chain_binding_mismatch)
+          end
+
+          def tasker_local_root_matches?(task:, dispatch:, **)
+            return false unless task.values_at(:parent_id, :master_id, :relationship_id).all?(&:nil?)
+            return false unless task[:bound_submission_key] && task[:bound_submission_key] == task[:idempotency_key]
+            return false unless dispatch.keys.sort == %i[entry_binding message_type options target_revision]
+
+            binding = dispatch[:entry_binding]
+            options = dispatch[:options]
+            return false unless binding[:invocation_ref] && binding[:invocation_digest] && options[:source] == 'owner'
+            return false unless options[:local_operation] == true && options[:chain_id] == binding[:chain_id]
+            return false if options.keys.intersect?(%i[exchange routing_key runner_routing_key parent_id master_id relationship_id])
+            return false unless options[:function_id] == task[:function_id] && options[:tenant_id] == task[:tenant_id]
+
+            options[:args] == options[:function_args] && options[:args] == json_load(task[:function_args])
           end
 
           def tasker_validate_local_input!(task:, dispatch:, parent:, **)
@@ -110,7 +132,9 @@ module Legion
           end
 
           def tasker_reject_local!(task:, **)
-            restored = tasker_compare_task(task: task, values: { status: task_status(name: :delayed) })
+            # Only relationship children are eligible for delayed delivery.
+            status = task[:parent_id] ? :delayed : :blocked
+            restored = tasker_compare_task(task: task, values: { status: task_status(name: status) })
             reason = restored[:changed] ? :local_dispatch_rejected : :local_dispatch_unknown
             tasker_bound_refusal!(task: task, reason: reason)
           end
@@ -122,7 +146,7 @@ module Legion
               return
             end
 
-            dispatch = tasker_dispatch_from_task(task: current)
+            dispatch = current[:parent_id] ? tasker_dispatch_from_task(task: current) : tasker_stored_payload(task: current)
             prepared = tasker_prepare_bound(task: current, dispatch: dispatch)
             tasker_bound_refusal!(task: current, reason: prepared[:reason]) unless prepared[:success]
             result = Legion::Ingress.run_admitted_local_root(task_id: task[:id], args: dispatch[:options][:args])
