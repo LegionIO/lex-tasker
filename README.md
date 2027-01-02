@@ -34,6 +34,8 @@ The workload owner records its original invocation and calls Host `Ingress.submi
 
 Tasker requires an active source and an enabled outgoing chain relationship. It inserts a single bound root under the complete graph revision, retains the owner, tenant, binding and arguments, and schedules that ID on the Host local pool. A local-only or fleet-capable source can use this path. Dispatch rechecks the stored task and graph before Host opens the task. An accepted local submission reports `scheduled: true` and `published: false`. Check the task itself for the actual outcome. Duplicate submissions retain the original identity and never schedule another execution. An uncertain handoff requires reconciliation. A rejected root stays blocked and cannot enter the delayed child queue.
 
+Tasker preserves the owner fields supplied by the verified Host admission. A local child inherits them from its saved parent. The completion message cannot replace them. Process ownership, principal source and authentication flags remain local. Fleet messages use the existing Transport metadata.
+
 The source must commit the result used by `CheckSubtask`. Each saved relationship then determines its own delivery location. Ordinary standalone local operations continue to use their existing Host path.
 
 ### Local children

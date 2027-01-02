@@ -4,6 +4,7 @@ require 'spec_helper'
 require 'legion/dispatch'
 require 'legion/extensions/tasker/runners/task_manager'
 require 'legion/extensions/tasker/runners/check_subtask'
+require 'legion/extensions/tasker/runners/fetch_delayed'
 require 'legion/extensions/tasker/runners/updater'
 require 'legion/extensions/transformer/client'
 
@@ -52,7 +53,7 @@ RSpec.describe Legion::Extensions::Tasker::Runners::TaskManager, '.submit_local_
     fixture[:trigger].runner.update(namespace: 'Example::Requests')
     fixture[:action].update(name: 'construct', remote_invocable: true)
     fixture[:action].runner.update(namespace: 'Example::Construction')
-    admission.merge!(principal_id: 'registered-owner', principal_type: 'human')
+    admission.merge!(principal_id: 'registered-owner', principal_type: :human, principal_source: :process, operation_owner: :process)
     expect(Legion::Transport::Publisher).not_to receive(:publish)
     initial = tasks.count
     receipt = manager.submit_local_root(**fields)
@@ -64,6 +65,8 @@ RSpec.describe Legion::Extensions::Tasker::Runners::TaskManager, '.submit_local_
     expect(saved).to include(message_type: 'local', entry_binding: binding, target_revision: a_string_matching(/\A[0-9a-f]{64}\z/))
     expect(saved[:options]).to include(source: 'owner', chain_id: binding[:chain_id], tenant_id: nil, local_operation: true,
                                        args: args, runner_class: 'Example::Requests', function: 'submit')
+    expect(saved[:options]).to include(principal_id: 'registered-owner', principal_type: 'human', principal_source: 'process', operation_owner: 'process')
+    expect(saved[:options]).not_to have_key(:principal_authenticated)
     expect(saved[:options].keys & %i[exchange routing_key runner_routing_key]).to be_empty
     expect(saved).not_to have_key(:publication)
     expect(manager.submit_local_root(**fields)).to include(created: false, task_id: root.id)
@@ -76,7 +79,8 @@ RSpec.describe Legion::Extensions::Tasker::Runners::TaskManager, '.submit_local_
     refs = { scope_ref: 'scope-1', operation_id: 'build', input_ref: 'material-1', input_digest: 'c' * 64 }
     result = { success: true, construction_policy: 'artifact_only', next: refs }
     root.update(status: 'task.completed', results: Legion::JSON.dump(result))
-    check = { runner_class: 'Example::Requests', function: 'submit', task_id: root.id, result: result, source: 'api', principal_id: 'spoofed' }
+    check = { runner_class: 'Example::Requests', function: 'submit', task_id: root.id, result: result, source: 'api',
+              principal_id: 'spoofed', principal_authenticated: true, principal_source: 'spoofed' }
     expect(checker.check_subtasks(**check, result: result.merge(next: {}))).to include(success: false, reason: :parent_mismatch)
     first = checker.check_subtasks(**check)
     expect(first).to include(success: true, created: 1, subtasks: 1)
@@ -87,7 +91,8 @@ RSpec.describe Legion::Extensions::Tasker::Runners::TaskManager, '.submit_local_
     payload = Legion::JSON.load(child[:payload])
     expect(payload).to include(message_type: 'local', entry_binding: binding, relationship_snapshot: include(id: fixture[:relationship].id))
     expect(payload[:options]).to include(local_operation: true, source: 'owner', chain_id: binding[:chain_id], args: refs,
-                                         principal_id: 'registered-owner', principal_type: 'human')
+                                         principal_id: 'registered-owner', principal_type: 'human', principal_source: 'process', operation_owner: 'process')
+    expect(payload[:options]).not_to have_key(:principal_authenticated)
     expect(payload[:options].keys & %i[exchange routing_key runner_routing_key]).to be_empty
     expect(checker.check_subtasks(**check)).to include(created: 0, task_ids: [child.id])
     expect(manager.submit_local_root(**fields)).to include(created: false, task_id: root.id, status: 'task.completed')
@@ -95,6 +100,33 @@ RSpec.describe Legion::Extensions::Tasker::Runners::TaskManager, '.submit_local_
     jobs.shift.call
     expect(ingress).to have_received(:run_admitted_local_root).with(task_id: child.id, args: refs).once
     expect(tasks.count).to eq(initial + 2)
+  end
+
+  it 'retains an authenticated origin and refuses owner drift at root replay and delayed child execution' do
+    fixture[:relationship].update(delay: 5)
+    verified = { principal_id: 'user-1', principal_type: 'human', originating_principal_id: 'user-1',
+                 originating_principal_type: 'human', principal_source: 'jwt', principal_authenticated: true }
+    admission.merge!(verified)
+    root = tasks[manager.submit_local_root(**fields).fetch(:task_id)]
+    expect(Legion::JSON.load(root[:payload])[:options]).to include(verified)
+    jobs.shift.call
+    admission[:principal_id] = 'user-2'
+    other = fields.merge(context: admission.merge(local_operation: true))
+    expect(manager.submit_local_root(**other)).to include(success: false, created: false, reason: :idempotency_conflict)
+
+    result = { next: { input_ref: 'item' } }
+    root.update(status: 'task.completed', results: Legion::JSON.dump(result))
+    check = { runner_class: 'Example::Source', function: 'produce', task_id: root.id, result: result }
+    child = tasks[checker.check_subtasks(**check).fetch(:task_ids).first]
+    payload = Legion::JSON.load(child[:payload])
+    expect(payload[:options]).to include(verified)
+    expect(payload[:options]).not_to have_key(:operation_owner)
+    payload[:options][:principal_id] = 'user-2'
+    child.update(payload: Legion::JSON.dump(payload))
+    expect(checker.check_subtasks(**check)).to include(success: false, reason: :idempotency_conflict)
+    expect(Legion::Extensions::Tasker::Runners::FetchDelayed.fetch(now: child[:created] + 6))
+      .to include(success: false, dispatched: 0, reason: :parent_mismatch)
+    expect(jobs).to be_empty
   end
 
   it 'rejects caller routing, identity and binding overrides before any write' do
@@ -229,6 +261,7 @@ RSpec.describe Legion::Extensions::Tasker::Runners::TaskManager, '.submit_local_
     it 'uses a real local pool and keeps the saved fleet child on its registered route' do
       fixture[:trigger].update(remote_invocable: false)
       fixture[:relationship].update(options: '{}', engine: nil, transformation: nil)
+      admission.merge!(principal_id: 'user-1', principal_type: 'human', principal_source: 'jwt', principal_authenticated: true)
       received = bind_task_receiver(exchange: 'example', tenant_id: tenant)
       opened = Queue.new
       allow(ingress).to receive(:run_admitted_local_root) { |**input| opened << input }
@@ -243,7 +276,12 @@ RSpec.describe Legion::Extensions::Tasker::Runners::TaskManager, '.submit_local_
       check = { task_id: root.id, runner_class: 'Example::Source', function: 'produce', tenant_id: tenant, result: result }
       outcome = checker.check_subtasks(**check)
       expect(outcome).to include(success: true, created: 1)
-      expect(received.pop(timeout: 2)).to include(task_id: outcome[:task_ids].first, function_id: fixture[:action].id, args: result)
+      delivery = received.pop(timeout: 2)
+      expect(delivery).to include(task_id: outcome[:task_ids].first, function_id: fixture[:action].id, args: result)
+      expect(delivery.keys & %i[operation_owner principal_source principal_authenticated]).to be_empty
+      fleet = Legion::JSON.load(tasks[outcome[:task_ids].first][:payload])[:options]
+      expect(fleet).to include(principal_id: 'user-1', principal_type: 'human')
+      expect(fleet.keys & %i[operation_owner principal_source principal_authenticated]).to be_empty
       expect(Legion::Dispatch).to have_received(:submit).once
     ensure
       Legion::Dispatch.reset!

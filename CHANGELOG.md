@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.4.25] - 2027-01-01
+
+### Fixed
+- Retain Host's verified process or authenticated owner on bound local roots and local children. Compare the saved owner on replay and before child execution. Keep local owner fields out of fleet messages.
+
 ## [0.4.24] - 2027-01-01
 
 ### Added

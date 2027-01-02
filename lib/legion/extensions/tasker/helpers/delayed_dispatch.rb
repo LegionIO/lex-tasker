@@ -8,6 +8,7 @@ module Legion
           DISPATCH_FIELDS = (Legion::Extensions::Tasker::PAYLOAD_METADATA + %i[event_key message_type relationship_type options]).freeze
           MESSAGE_FIELDS = (Legion::Transport::Task::Protocol::METADATA_FIELDS +
                             %i[runner_id routing_key exchange type conditions transformation args function_args results]).freeze
+          LOCAL_MESSAGE_FIELDS = (MESSAGE_FIELDS + [:local_operation] + Legion::Extensions::Tasker::LOCAL_OWNER_FIELDS).uniq.freeze
           HISTORICAL_FIELDS = (MESSAGE_FIELDS + %i[relationship_type delay options payload status success debug allow_new_chains
                                                    trigger_id action_id namespace queue]).freeze
           PARENT_FIELDS = (MESSAGE_FIELDS + %i[result original_args required_parent_status polling task_protocol_version success status]).freeze
@@ -120,7 +121,7 @@ module Legion
             options = payload[:options]
             tasker_supported_fields!(task: task, fields: payload, allowed: DISPATCH_FIELDS)
             local = payload[:message_type] == 'local'
-            tasker_supported_fields!(task: task, fields: options, allowed: local ? MESSAGE_FIELDS + [:local_operation] : MESSAGE_FIELDS)
+            tasker_supported_fields!(task: task, fields: options, allowed: local ? LOCAL_MESSAGE_FIELDS : MESSAGE_FIELDS)
             tasker_historical_type!(task: task, snapshot: payload)
             tasker_validate_envelope!(task: task, options: options, local: local)
             binding = tasker_bound_binding(task: task, context: options, payload: payload)

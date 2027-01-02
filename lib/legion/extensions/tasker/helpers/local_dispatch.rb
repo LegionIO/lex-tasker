@@ -72,6 +72,16 @@ module Legion
               defined?(Legion::Ingress) && Legion::Ingress.respond_to?(:run_admitted_local_root)
           end
 
+          def tasker_local_owner(task:, **)
+            payload = tasker_stored_payload(task: task)
+            return {} unless tasker_canonical_payload?(payload: payload)
+
+            owner = payload[:options].slice(*Legion::Extensions::Tasker::LOCAL_OWNER_FIELDS)
+            return owner if payload[:message_type] == 'local'
+
+            owner.slice(*Legion::Transport::Task::Protocol::METADATA_FIELDS)
+          end
+
           def tasker_validate_local!(task:, dispatch:, graph:, parent:, **)
             tasker_bound_refusal!(task: task, reason: :local_dispatch_unavailable) unless tasker_local_dispatch_available?
             endpoint = tasker_graph_registration(graph: graph, function_id: task[:function_id], tenant_id: task[:tenant_id],
@@ -111,6 +121,7 @@ module Legion
             unless task[:bound_submission_key] == tasker_models::Task.idempotency_key_for(key) &&
                    task[:master_id] == (parent[:master_id] || parent[:id]) && task[:depth] == parent[:depth] + 1 &&
                    options.slice(*fields) == task.slice(*fields) && options[:trigger_function_id] == parent[:function_id] &&
+                   options.slice(*Legion::Extensions::Tasker::LOCAL_OWNER_FIELDS) == tasker_local_owner(task: parent) &&
                    options[:function_args] == tasker_parent_arguments(parent: parent) &&
                    task[:function_args].is_a?(String) && options[:args] == json_load(task[:function_args])
               tasker_bound_refusal!(task: task, reason: :parent_mismatch)

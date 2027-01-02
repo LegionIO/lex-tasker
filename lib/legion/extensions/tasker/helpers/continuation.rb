@@ -188,9 +188,9 @@ module Legion
             dispatch = { relationship_type: 'chain', child_index: index, entry_binding: binding, relationship_snapshot: edge,
                          target_revision: tasker_target_revision(registration: registration) }
             if tasker_local_edge?(edge: edge)
-              return dispatch.merge(message_type: 'local',
-                                    options:      envelope.except(:runner_routing_key).merge(local_operation: true,
-                                                                                             tenant_id:       parent[:tenant_id]))
+              options = envelope.except(:runner_routing_key, *Legion::Extensions::Tasker::LOCAL_OWNER_FIELDS)
+              options.merge!(tasker_local_owner(task: parent))
+              return dispatch.merge(message_type: 'local', options: options.merge(local_operation: true, tenant_id: parent[:tenant_id]))
             end
 
             stage = tasker_stage(envelope: envelope)
@@ -222,7 +222,7 @@ module Legion
             deadlines = deadlines.map { |value| value.is_a?(String) ? Time.parse(value) : value }
             inherited = saved.slice(:source, :correlation_id, :schedule_id, :occurrence_id, :definition_version)
             if payload[:message_type] == 'local'
-              owners = %i[principal_id principal_type originating_principal_id originating_principal_type]
+              owners = Legion::Extensions::Tasker::LOCAL_OWNER_FIELDS
               context = context.except(*owners).merge(saved.slice(*owners))
             end
             result = context.except(:engine, :engine_options, :schema).merge(inherited).merge(original_args: args, args: args)
@@ -234,10 +234,12 @@ module Legion
             payload = tasker_stored_payload(task: task)
             original = json_load(values[:payload])
             fields = %i[relationship_id function_id parent_id master_id tenant_id depth idempotency_key]
+            input = %i[function_args results]
+            input += Legion::Extensions::Tasker::LOCAL_OWNER_FIELDS if original[:message_type] == 'local'
             valid = task.slice(*fields) == values.slice(*fields) && payload[:entry_binding] == binding &&
                     payload[:child_index] == index && payload[:relationship_snapshot] == original[:relationship_snapshot] &&
                     payload[:target_revision] == original[:target_revision] &&
-                    payload.fetch(:options).slice(:function_args, :results) == original.fetch(:options).slice(:function_args, :results) &&
+                    payload.fetch(:options).slice(*input) == original.fetch(:options).slice(*input) &&
                     task[:function_args].is_a?(String) && json_load(task[:function_args]) == payload[:options][:args]
             tasker_bound_refusal!(task: task, reason: :idempotency_conflict) unless valid
           end
