@@ -564,8 +564,11 @@ RSpec.describe Legion::Extensions::Tasker::Runners::CheckSubtask do
     delayed = children.select { |child| child[:task_delay] == 5 }
     expect(delayed.length).to eq(2)
     fetcher = Legion::Extensions::Tasker::Runners::FetchDelayed
-    expect(fetcher.fetch(now: delayed.last[:created] + 4)).to include(dispatched: 0)
-    expect(fetcher.fetch(now: delayed.last[:created] + 5)).to include(dispatched: 2)
+    # Separate guarded inserts can fall on opposite sides of a clock tick.
+    first_due, last_due = delayed.map { |child| child[:created] + child[:task_delay] }.minmax
+    expect(fetcher.fetch(now: first_due - 1)).to include(dispatched: 0)
+    expect(fetcher.fetch(now: last_due)).to include(dispatched: 2)
+    expect(fetcher.fetch(now: last_due + 1)).to include(dispatched: 0)
     direct = Array.new(2) { @received.pop(timeout: 1) }
     staged = Array.new(6) { @staged.pop(timeout: 1) }
     expect(direct.map { |message| message[:args] }).to eq(values)
