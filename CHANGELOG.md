@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.4.21] - 2027-01-01
+
+### Fixed
+- Hold delayed delivery and receiver pickup when a named relationship has only a chain ID and no saved entry binding. Preserve the original task for reconciliation and keep standalone relationships available.
+
 ## [0.4.20] - 2027-01-01
 
 ### Fixed

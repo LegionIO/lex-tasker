@@ -161,7 +161,9 @@ module Legion
             if relationship && relationship[:relationship_type] == 'chain'
               valid = relationship[:active] && relationship[:status] == 'active' && relationship[:action_id] == task[:function_id]
               if relationship[:chain_id]
-                valid &&= relationship[:chain_id] == dispatch[:options][:chain_id] && tasker_graph_chain(chain_id: relationship[:chain_id])
+                chain_id = relationship[:chain_id]
+                valid &&= dispatch.dig(:entry_binding, :chain_id) == chain_id && dispatch[:options][:chain_id] == chain_id &&
+                          tasker_graph_chain(chain_id: chain_id)
               end
               tasker_bound_refusal!(task: task, reason: :chain_binding_mismatch) unless valid
               return

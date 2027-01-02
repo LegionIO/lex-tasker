@@ -10,7 +10,7 @@ gem install lex-tasker
 
 Tasker needs the shared `Legion::Data::Model` lifecycle and connected transport. It never opens a machine-local store. Data owns the database adapter and connection settings. Run Data and extension migrations before starting the actors. The standalone lookup client does not require the host.
 
-Tasker 0.4.20 requires published `legion-data` 1.11.29 or later and `legion-transport` 1.4.35 or later. Data supplies guarded bound writes and byte-safe Task updates on SQLite and PostgreSQL. CI runs the full suite against published dependencies, including an isolated PostgreSQL suite.
+Tasker 0.4.21 requires published `legion-data` 1.11.29 or later and `legion-transport` 1.4.35 or later. Data supplies guarded bound writes and byte-safe Task updates on SQLite and PostgreSQL. CI runs the full suite against published dependencies, including an isolated PostgreSQL suite.
 
 `LEGION_MODE=lite` selects in-process transport. That transport is not durable and does not replace task persistence.
 
@@ -37,6 +37,8 @@ A known preparation failure or a definite `unroutable` or `nacked` rejection can
 The delayed fetch and wake use bounded eligible-work queries. Future work waits until its original delay is due. Cancellation and expiry may end the wait earlier. Delivery rechecks the stored delay and deadlines. One unroutable destination does not prevent the rest of an eligible batch from being examined; the publication error is still raised.
 
 Ordinary delayed reads cover all tenants in the bound shared store. Each task retains its saved tenant; the process tenant setting does not filter this fleet queue. Prior specialized reservations are not resumed. Historical numeric strings such as `"30"` remain valid delays under the same finite, nonnegative normalization as numeric values.
+
+If an older child of a named relationship carries only the chain ID, delayed delivery and receiver pickup return `chain_binding_mismatch`. Tasker leaves the original row unchanged for the workflow owner to reconcile. The current graph cannot supply the missing admission record.
 
 A selected unsupported relationship type returns `task.blocked`, `unsupported_relationship_type` and its relationship ID before any child is created or sent. Unknown envelope controls and unsupported saved types hold the original task unchanged. Business keys inside arguments and results remain opaque. Before activating an affected workflow, its owner must reconcile old publications, confirm the installed rules and validate destination receipts. Unrelated fleets need no optional workflow packages. Tasker does not reinterpret specialized historical types as ordinary work. Existing task IDs, payloads, lineage, receipts and uncertain send claims remain in place. Owners must qualify their receivers and saved routing before activating affected relationships; this release performs no conversion or replay.
 

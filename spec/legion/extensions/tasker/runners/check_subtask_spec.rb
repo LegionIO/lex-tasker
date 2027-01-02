@@ -95,6 +95,26 @@ RSpec.describe Legion::Extensions::Tasker::Runners::CheckSubtask do
     expect(@staged).to be_empty
   end
 
+  it 'holds delayed delivery and receiver pickup when a named child retained only the chain ID' do
+    fixture = seed_bound_graph(allow_new_chains: true)
+    parent_id = fixture[:parent][:id]
+    identity = { parent_id: parent_id, master_id: parent_id, relationship_id: fixture[:relationship].id,
+                 function_id: fixture[:action].id, tenant_id: 'tenant' }
+    options = identity.merge(chain_id: fixture[:chain].id, args: { value: 42 }, function: 'consume', runner_class: 'Example::Target',
+                             runner_routing_key: 'example.target.consume', routing_key: 'example.target.consume')
+    fields = identity.merge(function_args: Legion::JSON.dump(options[:args]), payload: Legion::JSON.dump({ message_type: 'dynamic', options: options }))
+    delayed = Legion::Data::Model::Task.create(**fields, status: 'task.delayed', task_delay: 1)
+    queued = Legion::Data::Model::Task.create(**fields, status: 'task.queued')
+    originals = [delayed.values.dup, queued.values.dup]
+    expect(Legion::Extensions::Tasker::Runners::FetchDelayed.fetch(now: delayed[:created] + 2))
+      .to include(success: false, dispatched: 0, reason: :chain_binding_mismatch, task_id: delayed.id)
+    expect(Legion::Extensions::Tasker::Runners::Updater.claim_execution(task_id: queued.id, function_id: fixture[:action].id,
+                                                                        args: options[:args], context: options))
+      .to include(may_execute: false, reason: :chain_binding_mismatch)
+    expect([delayed.refresh.values, queued.refresh.values]).to eq(originals)
+    expect(@received).to be_empty
+  end
+
   it 'holds a new edge before first expansion and again before delivering a delayed child' do
     fixture = seed_bound_graph(delay: 3, allow_new_chains: true)
     chain = fixture[:chain]
